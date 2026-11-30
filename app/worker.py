@@ -1251,9 +1251,9 @@ class Worker:
 
         Each member's /days.json is fetched independently, then intersected:
         a day only counts if every member's application can be scheduled on
-        it. The earliest such day is then checked for total time-slot
-        capacity across all members (/times.json, one call per member) --
-        booking only proceeds once that total reaches ``group.min_slots``,
+        it. Common days are checked in order for total time-slot capacity
+        across all members (/times.json, one call per member and date).
+        Booking only proceeds once that total reaches ``group.min_slots``,
         since with fewer slots than members some of them would inevitably
         lose the race to each other or to an outside applicant.
         """
@@ -1381,34 +1381,47 @@ class Worker:
             )
             return
 
-        day = common[0]
-        per_member_times: Dict[str, List[str]] = {}
-        for member in members:
-            if self._stop.is_set():
-                return
-            with http.urgent():
-                times = client.get_available_times(member, facility_id, day)
-            per_member_times[member] = times or []
+        for day in common:
+            per_member_times: Dict[str, List[str]] = {}
+            lookup_failed = False
+            for member in members:
+                if self._stop.is_set():
+                    return
+                with http.urgent():
+                    times = client.get_available_times(member, facility_id, day)
+                if times is None:
+                    lookup_failed = True
+                per_member_times[member] = times or []
 
-        total_slots = sum(len(t) for t in per_member_times.values())
+            total_slots = sum(len(t) for t in per_member_times.values())
+            has_capacity = total_slots >= group.min_slots and all(per_member_times.values())
+            if lookup_failed or has_capacity:
+                break
+            if day != common[-1]:
+                self.log(
+                    f"[{account.name}] group ({label}) {consulate_name(facility_id)} "
+                    f"@ {day}: insufficient time slots; checking next common day"
+                )
+
         self._record_group_metric(
             account, label, facility_id, group.min_slots,
             common_days=len(common), earliest_common=day, slots_found=total_slots,
+            error="time slot lookup failed" if lookup_failed else "",
         )
-        if total_slots < group.min_slots or any(not t for t in per_member_times.values()):
+        if lookup_failed or not has_capacity:
+            reason = (
+                "time slot lookup failed"
+                if lookup_failed else f"only {total_slots} slot(s), waiting for {group.min_slots}"
+            )
             self.log(
                 f"[{account.name}] group ({label}) {consulate_name(facility_id)} "
-                f"@ {day}: only {total_slots} time slot(s) between them, need "
-                f"{group.min_slots}; waiting for more capacity"
+                f"@ {day}: {reason}"
             )
             for member in members:
                 self.store.update_application(
                     account.name,
                     member,
-                    message=(
-                        f"group: {day} at {consulate_name(facility_id)} has only "
-                        f"{total_slots} slot(s), waiting for {group.min_slots}"
-                    ),
+                    message=f"group: {day} at {consulate_name(facility_id)}: {reason}",
                 )
             return
 
@@ -1560,7 +1573,9 @@ class Worker:
                 status.acceptable_count = len(acceptable)
                 if acceptable:
                     status.earliest_acceptable = acceptable[0]
-                    candidates.append(Slot(app.schedule_id, facility_id, acceptable[0]))
+                    candidates.extend(
+                        Slot(app.schedule_id, facility_id, day) for day in dict.fromkeys(acceptable)
+                    )
                 if best_overall is None or days[0] < best_overall[0]:
                     best_overall = (days[0], facility_id)
 
@@ -1596,12 +1611,12 @@ class Worker:
             message="" if candidates else "no acceptable slot yet",
         )
 
-        if not candidates:
-            return
-
-        slot = self._pick(candidates, target)
-        self.log(f"[{account.name}] {app.display_name}: MATCH {slot}")
-        self._attempt_booking(account, client, app, slot, schedule)
+        for slot in self._order_candidates(candidates, target):
+            if self._stop.is_set():
+                return
+            self.log(f"[{account.name}] {app.display_name}: MATCH {slot}")
+            if not self._attempt_booking(account, client, app, slot, schedule):
+                return
 
     @staticmethod
     def _booking_ceiling(schedule: Optional[Schedule]) -> Tuple[bool, Optional[date]]:
@@ -1626,11 +1641,11 @@ class Worker:
         return True, None
 
     @staticmethod
-    def _pick(candidates: List[Slot], target: Target) -> Slot:
+    def _order_candidates(candidates: List[Slot], target: Target) -> List[Slot]:
         if target.prefer_earliest:
             order = target.consulates
-            return min(candidates, key=lambda s: (s.day, order.index(s.facility_id)))
-        return candidates[0]
+            return sorted(candidates, key=lambda s: (s.day, order.index(s.facility_id)))
+        return candidates
 
     def _book(self, client: AisClient, app: Application, slot: Slot) -> bool:
         warmed = client.peek_prewarmed(
@@ -1646,6 +1661,8 @@ class Worker:
             return client.book_prewarmed(
                 slot, warmed, dry_run=self.config.test_mode,
                 speculative=self.config.speculative_booking,
+                retry_attempts=self.config.booking_retry_attempts,
+                retry_delay=self.config.booking_retry_delay,
             )
         return client.book(
             slot,
@@ -1657,14 +1674,15 @@ class Worker:
     def _attempt_booking(
         self, account: Account, client: AisClient, app: Application, slot: Slot,
         schedule: Optional[Schedule] = None,
-    ) -> None:
+    ) -> bool:
+        """Return whether this candidate was empty and another can be checked."""
         schedule_id = app.schedule_id
         with self._booking_lock:
             if self._booked.get(schedule_id) or schedule_id in self._booking_in_flight:
-                return
+                return False
             self._booking_in_flight.add(schedule_id)
         try:
-            self._run_booking(account, client, app, slot, schedule)
+            return self._run_booking(account, client, app, slot, schedule)
         finally:
             with self._booking_lock:
                 self._booking_in_flight.remove(schedule_id)
@@ -1672,7 +1690,7 @@ class Worker:
     def _run_booking(
         self, account: Account, client: AisClient, app: Application, slot: Slot,
         schedule: Optional[Schedule],
-    ) -> None:
+    ) -> bool:
         # Last line of defence before anything is POSTed: whatever path got us
         # here, an existing appointment is only ever moved earlier.
         can_book, ceiling = self._booking_ceiling(schedule)
@@ -1686,7 +1704,7 @@ class Worker:
             self.store.update_application(
                 account.name, app.schedule_id, message=f"not rescheduled: {reason}"
             )
-            return
+            return False
         # Notified *after* the booking attempt, not before: the site can take
         # the last slot on this day within seconds, so nothing should sit
         # between the match and the booking request itself. The Telegram
@@ -1704,7 +1722,7 @@ class Worker:
                 account.name, app.schedule_id, message=f"booking failed: {exc}"
             )
             self.notifier.booking_failed(account.name, app.display_name, str(exc))
-            return
+            return False
         except Exception as exc:  # noqa: BLE001 - keep other applications alive
             self.log(
                 f"[{account.name}] unexpected booking error: {exc} "
@@ -1714,7 +1732,7 @@ class Worker:
             self.store.update_application(
                 account.name, app.schedule_id, message=f"booking error: {exc}"
             )
-            return
+            return False
 
         self.log(
             f"[{account.name}] booking attempt for schedule {slot.schedule_id} "
@@ -1743,7 +1761,12 @@ class Worker:
                 account.name, app.display_name, slot.consulate, slot.day, slot.time
             )
             self.store.save()
-        elif self.config.test_mode:
+        elif slot.no_time_slots and not slot.post_attempted:
+            self.store.update_application(
+                account.name, app.schedule_id, message=f"{slot}: no bookable times; no POST sent",
+            )
+            return True
+        elif self.config.test_mode and slot.time:
             self.notifier.slot_found(
                 account.name,
                 app.display_name,
@@ -1757,7 +1780,7 @@ class Worker:
                 app.schedule_id,
                 message=f"test mode: would book {slot}",
             )
-        else:
+        elif slot.post_attempted:
             self.notifier.slot_found(
                 account.name,
                 app.display_name,
@@ -1771,3 +1794,8 @@ class Worker:
                 app.schedule_id,
                 message="booking did not go through; will retry",
             )
+        else:
+            self.store.update_application(
+                account.name, app.schedule_id, message="booking not submitted; will retry",
+            )
+        return False

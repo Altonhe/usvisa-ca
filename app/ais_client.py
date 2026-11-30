@@ -176,6 +176,8 @@ class Slot:
     facility_id: int
     day: date
     time: str = ""
+    no_time_slots: bool = field(default=False, init=False, repr=False, compare=False)
+    post_attempted: bool = field(default=False, init=False, repr=False, compare=False)
 
     @property
     def consulate(self) -> str:
@@ -1078,10 +1080,17 @@ class AisClient:
         warmed: PrewarmedForm,
         dry_run: bool = True,
         speculative: bool = False,
+        retry_attempts: int = 1,
+        retry_delay: float = 0.0,
     ) -> bool:
+        slot.no_time_slots = slot.post_attempted = False
         if self._times_socks_proxy:
-            return self._book_both_routes(slot, dry_run, warmed=warmed)
-        return self._book_prewarmed_form(slot, warmed, dry_run, speculative)
+            return self._book_both_routes(
+                slot, dry_run, warmed=warmed, retry_attempts=retry_attempts, retry_delay=retry_delay,
+            )
+        return self._book_prewarmed_form(
+            slot, warmed, dry_run, speculative, retry_attempts=retry_attempts, retry_delay=retry_delay,
+        )
 
     def _book_both_routes(
         self, slot: Slot, dry_run: bool, *, warmed: Optional[PrewarmedForm] = None,
@@ -1130,6 +1139,7 @@ class AisClient:
 
     def _book_prewarmed_form(
         self, slot: Slot, warmed: PrewarmedForm, dry_run: bool, speculative: bool = False,
+        *, retry_attempts: int = 1, retry_delay: float = 0.0,
     ) -> bool:
         """Submit a booking using an already-parsed form.
 
@@ -1166,6 +1176,7 @@ class AisClient:
             attempt = dict(payload)
             attempt[TIME_KEY] = guess
             with self._log_booking_step(slot, "speculative POST"):
+                slot.post_attempted = True
                 resp = self._post_prewarmed(attempt, warmed)
             slot.time = guess
             with self._log_booking_step(slot, "confirmation"):
@@ -1176,15 +1187,11 @@ class AisClient:
             slot.time = ""
             self._log("speculative attempt did not take; falling back to times.json")
 
-        if not slot.time:
-            times = self.get_available_times(slot.schedule_id, slot.facility_id, slot.day)
-            if not times:
-                return False
-            self.remember_times(slot.schedule_id, slot.facility_id, times)
-            slot.time = times[0]
-        if not _usable_time(slot.time):
-            self._log(f"refusing to book {slot}: no usable time slot ({slot.time!r})")
+        if not self._resolve_booking_time(slot, retry_attempts, retry_delay, remember=True):
             return False
+        if not warmed.is_fresh(self._booking_prewarm_ttl):
+            self._log(f"prewarmed form expired for schedule {slot.schedule_id}; fetching it again")
+            return self._book_fresh_form(slot, dry_run, retry_attempts, retry_delay)
         payload[TIME_KEY] = slot.time
 
         redacted = {k: v for k, v in payload.items() if k != "authenticity_token"}
@@ -1224,25 +1231,31 @@ class AisClient:
         retry_attempts: int = 1,
         retry_delay: float = 0.0,
     ) -> bool:
+        slot.no_time_slots = slot.post_attempted = False
         if self._times_socks_proxy:
             return self._book_both_routes(
                 slot, dry_run, retry_attempts=retry_attempts, retry_delay=retry_delay,
             )
         return self._book_fresh_form(slot, dry_run, retry_attempts, retry_delay)
 
-    def _resolve_booking_time(self, slot: Slot, retry_attempts: int, retry_delay: float) -> bool:
+    def _resolve_booking_time(self, slot: Slot, retry_attempts: int, retry_delay: float,
+                              *, remember: bool = False) -> bool:
         if not slot.time:
-            for attempt in range(1, max(1, retry_attempts) + 1):
+            attempts = max(1, retry_attempts)
+            for attempt in range(1, attempts + 1):
                 times = self.get_available_times(slot.schedule_id, slot.facility_id, slot.day)
                 if times:
                     slot.time = times[0]
+                    if remember:
+                        self.remember_times(slot.schedule_id, slot.facility_id, times)
                     break
-                if attempt < retry_attempts:
+                if attempt < attempts:
                     with self._log_booking_step(
-                        slot, f"wait before times.json attempt {attempt + 1}/{retry_attempts}"
+                        slot, f"wait before times.json attempt {attempt + 1}/{attempts}"
                     ):
                         time.sleep(retry_delay)
-            if not slot.time:
+            else:
+                slot.no_time_slots = times == []
                 return False
         if not _usable_time(slot.time):
             self._log(f"refusing to book {slot}: no usable time slot ({slot.time!r})")
@@ -1301,6 +1314,7 @@ class AisClient:
     def _submit_booking(self, slot: Slot, post: Callable[[], http.Response]) -> bool:
         try:
             with self._log_booking_step(slot, "POST"):
+                slot.post_attempted = True
                 resp = post()
         except http.RequestException:
             if self._booking_transport.get() is not None:
@@ -1328,12 +1342,12 @@ class AisClient:
             self._log(f"application now shows appointment: {confirmed}")
             parsed = parse_site_date(confirmed)
             if parsed is None:
-                self._log("could not parse the confirmed date; treating as success")
+                self._log("could not parse the confirmed date")
+            elif parsed == slot.day:
                 return True
-            if parsed == slot.day:
-                return True
-            self._log(f"date mismatch: wanted {slot.day}, site shows {parsed}")
-            return False
+            else:
+                self._log(f"date mismatch: wanted {slot.day}, site shows {parsed}")
+                return False
 
         for needle in ("no longer available", "not available", "invalid", "error"):
             if needle in text:

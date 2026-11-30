@@ -7,10 +7,14 @@ candidates are chosen and once more right before anything is POSTed.
 
 from datetime import date
 from threading import Event, Thread
+from types import SimpleNamespace
 
-from app.ais_client import Schedule, Slot
+import pytest
+
+from app.ais_client import AisClient, Schedule, Slot
 from app.config import (Account, Application, Config, DashboardConfig, Group,
                         Target, TelegramConfig)
+from app.htmlutil import Page
 from app.notifier import TelegramNotifier
 from app.store import Store
 from app.worker import Worker
@@ -112,6 +116,68 @@ def test_earlier_slot_is_booked(tmp_path):
     sweep(worker, account, client, reschedule(),
           [date(2027, 1, 15), date(2027, 6, 1)])
     assert [s.day for s in client.booked] == [date(2027, 1, 15)]
+
+
+@pytest.mark.parametrize("next_times", [[], ["09:15"]])
+def test_empty_date_checks_next_candidate_without_an_attempted_alert(tmp_path, monkeypatch, next_times):
+    worker, account = build(tmp_path)
+    worker.config.test_mode = False
+    worker.config.booking_retry_attempts = 2
+    worker.config.booking_retry_delay = 0
+    client = AisClient("a@example.com", "p", logger=lambda message: None)
+    schedule = reschedule()
+    earlier, next_day = date(2027, 1, 15), date(2027, 2, 1)
+    lookups, posts, alerts = [], [], []
+
+    def times(schedule_id, facility_id, day):
+        lookups.append(day)
+        return next_times if day == next_day else []
+
+    def post(url, data, **kwargs):
+        posts.append(data)
+        return SimpleNamespace(text="successfully scheduled", url=url)
+
+    monkeypatch.setattr(client, "open_appointment_page", lambda schedule_id: Page(
+        '<form id="appointment-form" action="/submit"></form>'
+    ))
+    assert client.prewarm_booking(schedule.id) is not None
+    monkeypatch.setattr(client, "get_available_times", times)
+    monkeypatch.setattr(client, "current_appointment", lambda schedule_id: None)
+    monkeypatch.setattr(client.session, "post", post)
+    monkeypatch.setattr(worker.notifier, "slot_found", lambda *args, **kwargs: alerts.append(kwargs))
+
+    sweep(worker, account, client, schedule, [earlier, earlier, next_day, date(2027, 4, 1)])
+
+    assert lookups == [earlier, earlier, next_day] + ([] if next_times else [next_day])
+    assert alerts == []
+    status = worker.store.snapshot()["accounts"][0]["applications"][0]
+    if next_times:
+        assert [p["appointments[consulate_appointment][date]"] for p in posts] == [next_day.isoformat()]
+        assert status["message"] == "booked"
+    else:
+        assert posts == []
+        assert "no POST sent" in status["message"]
+
+
+def test_unconfirmed_post_reports_attempt_without_trying_later_candidate(tmp_path, monkeypatch):
+    worker, account = build(tmp_path)
+    worker.config.test_mode = False
+    alerts = []
+
+    class UnconfirmedClient(FakeClient):
+        def book(self, slot, **kwargs):
+            self.booked.append(slot)
+            slot.time = "09:15"
+            slot.post_attempted = True
+            return False
+
+    client = UnconfirmedClient()
+    monkeypatch.setattr(worker.notifier, "slot_found", lambda *args, **kwargs: alerts.append(kwargs))
+    earlier, next_day = date(2027, 1, 15), date(2027, 2, 1)
+    sweep(worker, account, client, reschedule(), [earlier, next_day])
+
+    assert [slot.day for slot in client.booked] == [earlier]
+    assert alerts == [{"booking": True}]
 
 
 def test_same_day_as_current_is_not_a_move(tmp_path):

@@ -128,11 +128,9 @@ speculative_booking: false
 fast_poll_interval: 0
 active_hours: []
 
-# A day can show as available in /days.json and then be empty in /times.json
-# a few seconds later -- someone else took the last slot in between. On a
-# match, book() re-checks /times.json this many times, waiting
-# booking_retry_delay seconds between checks, before giving up on that day
-# until the next full sweep.
+# A day listed in /days.json can have no bookable times in /times.json.
+# Check /times.json up to this many times per candidate, including when a
+# form is prewarmed. Wait booking_retry_delay seconds between checks.
 booking_retry_attempts: 3
 booking_retry_delay: 2
 

@@ -105,7 +105,7 @@ def test_pick_prefers_earliest_across_consulates():
         Slot("1", 95, date(2027, 10, 7)),
     ]
     # Vancouver is later in the preference list but much earlier in time.
-    assert Worker._pick(candidates, target).facility_id == 95
+    assert Worker._order_candidates(candidates, target)[0].facility_id == 95
 
 
 def test_pick_breaks_date_ties_by_preference_order():
@@ -114,7 +114,7 @@ def test_pick_breaks_date_ties_by_preference_order():
         Slot("1", 95, date(2027, 5, 1)),
         Slot("1", 94, date(2027, 5, 1)),
     ]
-    assert Worker._pick(candidates, target).facility_id == 94
+    assert Worker._order_candidates(candidates, target)[0].facility_id == 94
 
 
 def test_pick_honours_strict_consulate_order():
@@ -124,7 +124,7 @@ def test_pick_honours_strict_consulate_order():
         Slot("1", 95, date(2027, 10, 7)),
     ]
     # First acceptable in list order wins, even though it is later.
-    assert Worker._pick(candidates, target).facility_id == 94
+    assert Worker._order_candidates(candidates, target) == candidates
 
 
 # ---------------------------------------------------------------------------
@@ -564,6 +564,19 @@ def test_group_common_day_but_not_enough_slots_waits(tmp_path):
     assert client.booked == []
     msg = store.snapshot()["accounts"][0]["applications"][0]["message"]
     assert "waiting for" in msg
+
+
+def test_group_checks_next_common_date_when_first_has_no_times(tmp_path):
+    earlier, later = date(2026, 10, 10), date(2026, 10, 15)
+    worker, _, client, account, by_id = _group_setup(
+        tmp_path,
+        days_by_member={"111": [earlier, later], "222": [earlier, later]},
+        times_by_member_day={(member, later): ["07:45", "08:00"] for member in ("111", "222")},
+    )
+
+    worker._sweep_group(account, client, account.groups[0], by_id)
+
+    assert [slot.day for slot in client.booked] == [later, later]
 
 
 def test_group_enough_slots_books_both_members_with_distinct_times(tmp_path):

@@ -214,6 +214,41 @@ def test_booking_distinguishes_empty_times_from_failed_lookups(
     assert all(f": {outcome} (" in line and line.endswith("s)") for line in lookups)
 
 
+@pytest.mark.parametrize("proxy", ["", "socks5h://proxy.invalid:1080"], ids=["single", "dual"])
+def test_prewarmed_booking_rechecks_times_before_giving_up(monkeypatch, proxy):
+    logs = []
+    waits = []
+    lookups = []
+    c = AisClient("a@example.com", "p", logger=logs.append, times_socks_proxy=proxy)
+    results = iter(([], None, ["07:15"]))
+
+    def times(schedule_id, facility_id, day):
+        lookups.append(day)
+        return next(results)
+
+    monkeypatch.setattr(c, "get_available_times", times)
+    monkeypatch.setattr(c, "open_appointment_page", lambda schedule_id: Page(
+        '<form id="appointment-form" action="/submit"></form>'
+    ))
+    monkeypatch.setattr("app.ais_client.time.sleep", waits.append)
+    monkeypatch.setattr(http.Session, "post", lambda *a, **kw: pytest.fail("dry run must not POST"))
+    slot = Slot("111", 94, date(2027, 7, 29))
+
+    assert c.book_prewarmed(slot, _warm(), dry_run=True, retry_attempts=3, retry_delay=2) is False
+    assert lookups == [slot.day] * 3
+    assert waits == [2, 2]
+    assert slot.time == "07:15" and not slot.post_attempted and not slot.no_time_slots
+
+
+def test_unreadable_date_does_not_confirm_a_rejected_booking(monkeypatch):
+    c = client()
+    monkeypatch.setattr(c, "current_appointment", lambda schedule_id: "unreadable date")
+    resp = Resp(422, text="invalid appointment")
+    slot = Slot("111", 94, date(2027, 7, 29), "07:15")
+
+    assert c._confirm_booking(slot, resp, Page(resp.text)) is False
+
+
 @pytest.mark.parametrize("winner", ["direct", "socks5h"])
 def test_both_routes_submit_the_first_valid_time_while_other_lookup_runs(monkeypatch, winner):
     logs = []
