@@ -49,7 +49,7 @@ class NetworkConfig:
     # Control API of the OpenVPN provider sidecar, e.g.
     # http://openvpn-provider:8080. Empty disables egress rotation.
     openvpn_provider_url: str = ""
-    # Proxy every AIS request goes through, e.g. socks5h://openvpn-socks:1080.
+    # Proxy for the primary AIS session, e.g. socks5h://openvpn-socks:1080.
     # Empty means direct.
     proxy: str = ""
     # HTTP relay gateway (app/gateway.py) for availability polls only; sign-in,
@@ -59,8 +59,8 @@ class NetworkConfig:
     # Probe the egress when a whole sweep fails, so an IP ban is not mistaken
     # for every account being banned at once.
     ip_ban_detection: bool = True
-    # If every VPN profile is refused but the host's own address is not, fall
-    # back to it (the bcpark behaviour). Off keeps traffic on the VPN only.
+    # If every VPN profile is refused but the host's own address is not, allow
+    # the primary session to switch to that address.
     direct_fallback: bool = False
     # Seconds to wait for a switched profile to report "connected".
     switch_timeout: int = 60

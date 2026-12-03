@@ -161,15 +161,14 @@ network:
   # (e.g. socks5h://user:pass@host:1080; socks5h resolves DNS on the proxy).
   # Off: direct. Sign-in and discovery use the primary session's route.
   use_proxy: false
-  # Poll days.json through the HTTP gateway stored as STARLINK_GATEWAY_URL /
-  # STARLINK_GATEWAY_KEY ({"target","method","headers"} + X-Starlink-Key).
-  # Only availability polls use it; a poll it cannot answer is re-sent over
-  # the route above, and a hit is confirmed over that route too.
+  # Query days.json directly first. If that request fails or the calendar is
+  # invalid, fall back to the HTTP gateway stored as STARLINK_GATEWAY_URL /
+  # STARLINK_GATEWAY_KEY. An empty calendar is a successful result.
   use_gateway: false
   ip_ban_detection: true
-  # If every VPN profile is refused but your own address is not, use it.
-  # Off by default: it puts your real IP in front of the site. While on it,
-  # the VPN is re-checked every vpn_retry_interval seconds and traffic moves
+  # If every VPN profile is refused, allow the primary session to switch to
+  # the host's address. While on it, the VPN is re-checked every
+  # vpn_retry_interval seconds and the primary session moves
   # back as soon as a profile is accepted.
   # With a SOCKS5 proxy configured, this also allows times.json to query both
   # routes in parallel. The first response with usable times supplies the slot.

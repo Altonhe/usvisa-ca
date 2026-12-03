@@ -253,7 +253,8 @@ class Session(_curl.Session):
         fails or returns a 403/429/5xx that is not the site's own reply, the
         poll is re-sent over the session's own route, so a broken gateway
         costs latency, never a missed calendar. ``gateway=`` forces a relay
-        for one call with no fallback.
+        for one call with no fallback. ``attempts=`` overrides the GET/HEAD
+        retry budget for this call.
         """
         explicit = kwargs.pop("gateway", None)
         poll = kwargs.pop("poll", False)
@@ -279,6 +280,10 @@ class Session(_curl.Session):
 
     def _attempts(self, method: str, args: tuple, kwargs: dict,
                   relay: Optional[_gateway.Gateway]) -> Response:
+        attempts = self.attempts
+        if "attempts" in kwargs:
+            kwargs = kwargs.copy()
+            attempts = max(1, int(kwargs.pop("attempts")))
         trace = _attempt_trace.get()
         proxy_scheme = ""
         if trace is not None and relay is None:
@@ -295,7 +300,7 @@ class Session(_curl.Session):
         if relay is not None:
             target = args[0] if args else kwargs["url"]
             relayed = {k: v for k, v in kwargs.items() if k not in ("proxies", "url")}
-        tries = self.attempts if str(method).upper() in _RETRYABLE_METHODS else 1
+        tries = attempts if str(method).upper() in _RETRYABLE_METHODS else 1
         for attempt in range(1, tries + 1):
             started = time.perf_counter() if trace is not None else 0.0
             if attempt > 1:

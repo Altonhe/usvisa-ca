@@ -259,7 +259,7 @@ def _unwrap(resp: Any) -> Tuple[int, List[Tuple[str, str]], bytes]:
     """
     error = _gateway_error(resp)
     if error is not None:
-        raise GatewayError(f"gateway HTTP {resp.status_code}: {error}")
+        raise GatewayError(f"gateway HTTP {resp.status_code}: {error}", response=resp)
     return resp.status_code, list(resp.headers.multi_items()), resp.content or b""
 
 # -- cookies -----------------------------------------------------------------

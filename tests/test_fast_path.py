@@ -48,7 +48,7 @@ def test_first_call_sends_no_conditional_header_and_caches_the_etag(monkeypatch)
     c = client()
     seen = []
 
-    def fake_get(url, headers=None, timeout=None):
+    def fake_get(url, headers=None, **kwargs):
         seen.append(headers or {})
         return Resp(200, [{"date": "2027-07-29", "business_day": True}], etag=ETAG)
 
@@ -69,7 +69,7 @@ def test_second_call_revalidates_and_a_304_replays_the_cached_body(monkeypatch):
         Resp(304, etag=ETAG),
     ]
 
-    def fake_get(url, headers=None, timeout=None):
+    def fake_get(url, headers=None, **kwargs):
         seen.append(headers or {})
         return responses.pop(0)
 
@@ -85,26 +85,92 @@ def test_second_call_revalidates_and_a_304_replays_the_cached_body(monkeypatch):
 def test_a_304_with_nothing_cached_is_not_invented_as_data(monkeypatch):
     c = client()
     monkeypatch.setattr(c.session, "get",
-                        lambda url, headers=None, timeout=None: Resp(304))
+                        lambda url, **kwargs: Resp(304))
     days, etag = c.get_available_days_meta("111", 94)
     assert days is None and etag is None
 
 
 def test_empty_calendar_is_data_not_an_error(monkeypatch):
-    """Toronto returning [] is a successful poll; only failures give None."""
-    c = client()
-    monkeypatch.setattr(c.session, "get",
-                        lambda url, headers=None, timeout=None: Resp(200, [], etag=ETAG))
+    """A valid empty calendar ends the poll on the first route."""
+    logs, routes = [], []
+    c = AisClient("a@example.com", "p", logger=logs.append)
+    c.session.poll_gateway = http.Gateway("https://gateway.invalid", "key")
+
+    def fake_get(url, **kwargs):
+        routes.append(kwargs.get("gateway"))
+        return Resp(200, [], etag=ETAG)
+
+    monkeypatch.setattr(c.session, "get", fake_get)
     days, etag = c.get_available_days_meta("111", 91)
     assert days == [] and etag == ETAG
+    assert routes == [None], "a valid empty result must not fall back to the gateway"
+    assert len(logs) == 1 and "route=direct HTTP 200: 0 date(s) (" in logs[0]
 
 
 def test_non_200_is_reported_as_failure(monkeypatch):
     c = client()
     monkeypatch.setattr(c.session, "get",
-                        lambda url, headers=None, timeout=None: Resp(503))
+                        lambda url, **kwargs: Resp(503))
     days, etag = c.get_available_days_meta("111", 94)
     assert days is None and etag is None
+
+
+@pytest.mark.parametrize("direct_response, detail", [
+    pytest.param(http.Timeout("timed out"), "HTTP n/a: Timeout", id="timeout"),
+    pytest.param(Resp(503), "HTTP 503: request failed", id="http-error"),
+    pytest.param(Resp(401), "HTTP 401: session no longer valid", id="unauthorized"),
+    pytest.param(Resp(200), "HTTP 200: invalid calendar response", id="non-json"),
+    pytest.param(Resp(200, {"error": "unavailable"}), "HTTP 200: invalid calendar response",
+                 id="bad-shape"),
+    pytest.param(Resp(200, [{"date": "bad-date"}]), "HTTP 200: invalid calendar response",
+                 id="bad-date"),
+])
+def test_days_falls_back_to_gateway_only_after_direct_fails(monkeypatch, direct_response, detail):
+    logs, calls = [], []
+    c = AisClient("a@example.com", "p", logger=logs.append)
+    gateway = c.session.poll_gateway = http.Gateway("https://gateway.invalid", "key")
+
+    def fake_get(url, headers, timeout, allow_redirects, **kwargs):
+        calls.append((url, headers, kwargs))
+        if kwargs.get("gateway") is gateway:
+            return Resp(200, [{"date": "2027-07-29"}], etag=ETAG)
+        if isinstance(direct_response, Exception):
+            raise direct_response
+        return direct_response
+
+    monkeypatch.setattr(c.session, "get", fake_get)
+
+    assert c.get_available_days_meta("111", 94) == ([date(2027, 7, 29)], ETAG)
+    assert [options for _, _, options in calls] == [{"proxies": {"all": ""}, "attempts": 1},
+                                                    {"gateway": gateway}]
+    assert calls[0][:2] == calls[1][:2]
+    assert len(logs) == 2
+    assert f"route=direct {detail} (" in logs[0]
+    assert "route=gateway HTTP 200: 1 date(s) (" in logs[1]
+
+
+def test_days_revalidates_a_separate_etag_on_each_route(monkeypatch):
+    c = client()
+    c.session.poll_gateway = http.Gateway("https://gateway.invalid", "key")
+    sent = []
+    responses = iter([
+        Resp(200, [{"date": "2027-07-29"}], ETAG),
+        Resp(503), Resp(200, [], 'W/"gateway"'),
+        Resp(503), Resp(304),
+        Resp(304),
+    ])
+
+    def fake_get(url, headers, **kwargs):
+        sent.append(headers.get("If-None-Match"))
+        return next(responses)
+
+    monkeypatch.setattr(c.session, "get", fake_get)
+
+    assert c.get_available_days("111", 94) == [date(2027, 7, 29)]
+    assert c.get_available_days("111", 94) == []
+    assert c.get_available_days("111", 94) == []
+    assert c.get_available_days("111", 94) == [date(2027, 7, 29)]
+    assert sent == [None, ETAG, None, ETAG, 'W/"gateway"', ETAG]
 
 
 # ---------------------------------------------------------------------------

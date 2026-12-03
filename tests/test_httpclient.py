@@ -80,6 +80,20 @@ def test_changing_egress_leaves_the_session_usable(local_server):
     assert session.proxies == {}
     assert session.get(url, timeout=5).status_code == 200
 
+
+def test_request_can_disable_proxy_without_changing_the_session(local_server, monkeypatch):
+    url, seen = local_server
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("NO_PROXY", "")
+    proxy = "socks5h://127.0.0.1:9"
+    with http.Session(proxy=proxy) as session:
+        session.cookies.set("test_session", "signed-in")
+        response = session.get(url, proxies={"all": ""}, timeout=5)
+        assert session.proxies == {"all": proxy}
+    assert response.status_code == 200
+    assert response.infos[http.CurlInfo.USED_PROXY] == 0
+    assert "test_session=signed-in" in seen[-1]["Cookie"]
+
 @pytest.mark.parametrize("status, replied", [
     (200, True), (302, True), (304, True), (401, True), (404, True), (422, True),
     (403, False), (407, False), (429, False), (500, False), (503, False),
@@ -172,6 +186,15 @@ def test_three_refusals_return_the_last_reply(flaky_server):
     assert resp.status_code == 403
     assert len(state["ports"]) == http.DEFAULT_ATTEMPTS == 3
     assert session.site_replies == 0
+
+
+def test_request_can_limit_get_to_one_attempt(flaky_server):
+    url, state = flaky_server
+    state["fails"] = 2
+    with http.Session() as session:
+        assert session.get(url, attempts=1, timeout=5).status_code == 403
+        assert len(state["ports"]) == 1 and session.retries == 0
+        assert session.attempts == http.DEFAULT_ATTEMPTS
 
 
 def test_post_is_never_retried(flaky_server):

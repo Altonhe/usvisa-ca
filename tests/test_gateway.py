@@ -177,8 +177,9 @@ def test_gateway_errors_are_egress_failures_not_site_replies(gateway_server):
     s = session(gw)
     s.attempts = 1
     try:
-        with pytest.raises(http.ProxyError, match="upstream request failed"):
+        with pytest.raises(http.ProxyError, match="upstream request failed") as failure:
             s.get(SITE + "/gateway-broken", timeout=5)
+        assert failure.value.response.status_code == 502
         bad = session(http.Gateway(gw.url, "wrong"))
         bad.attempts = 1
         try:

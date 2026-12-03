@@ -213,9 +213,9 @@ class AisClient:
         self.request_delay = request_delay
         self._log = logger or (lambda msg: print(msg, flush=True))
         self.landing_url: str = ""
-        # url -> (etag, last parsed payload). Lets a 304 replay the previous
-        # body, and lets callers use the etag as a calendar identity.
-        self._etag_cache: Dict[str, Tuple[str, Any]] = {}
+        # Store dates by (route, URL) so a 304 can only revalidate that
+        # route's last calendar. Other JSON reads use the URL alone.
+        self._etag_cache: Dict[Union[str, Tuple[str, str]], Tuple[str, Any]] = {}
         self._etag_lock = threading.Lock()
         # Pre-warmed booking form state, keyed by schedule_id.
         self._prewarmed: Dict[str, "PrewarmedForm"] = {}
@@ -327,33 +327,28 @@ class AisClient:
         payload, _etag, _fresh = self._get_json_meta(url, referer=referer)
         return payload
 
-    def _get_json_meta(
-        self, url: str, referer: str = "", poll: bool = False,
-        session: Optional[http.Session] = None,
-    ):
-        """GET a JSON endpoint, reporting the server's ETag alongside the body.
-
-        Returns ``(payload, etag, from_cache)``. ``payload`` is ``None`` only
-        when the request genuinely failed.
-
-        The site serves ``days.json`` with a weak ETag and
-        ``must-revalidate`` (verified against the live host), and answers
-        ``If-None-Match`` with a 304. A 304 carries no body, so the previously
-        parsed payload is replayed -- the caller cannot tell the difference,
-        it just costs a fraction of the bytes.
-
-        The ETag is surfaced because it doubles as an *identity* for the
-        calendar: two sibling schedule_ids at the same facility come back with
-        the same ETag, which is the server stating outright that they are the
-        same resource. That is a far stronger signal than comparing bodies
-        ourselves, and it is what lets several applications share one request.
-        """
+    @staticmethod
+    def _json_headers(referer: str) -> Dict[str, str]:
         headers = {
             "X-Requested-With": "XMLHttpRequest",
             "Accept": "application/json, text/javascript, */*; q=0.01",
         }
         if referer:
             headers["Referer"] = referer
+        return headers
+
+    def _get_json_meta(
+        self, url: str, referer: str = "", session: Optional[http.Session] = None,
+    ):
+        """GET a JSON endpoint, reporting the server's ETag alongside the body.
+
+        Returns ``(payload, etag, from_cache)``. ``payload`` is ``None`` only
+        when the request genuinely failed.
+
+        A 304 replays the previously parsed payload. An explicitly supplied
+        session has its own route and reads a fresh snapshot.
+        """
+        headers = self._json_headers(referer)
 
         # Racing routes fetch independent snapshots. A late response must not
         # modify the main session's cache or replay the other route's result.
@@ -366,21 +361,11 @@ class AisClient:
         if cached:
             headers["If-None-Match"] = cached[0]
 
-        fallbacks = getattr(session, "gateway_fallbacks", 0)
         try:
-            if poll and getattr(session, "poll_gateway", None) is not None:
-                resp = session.get(url, headers=headers, timeout=self.timeout, poll=True)
-            else:
-                resp = session.get(url, headers=headers, timeout=self.timeout)
+            resp = session.get(url, headers=headers, timeout=self.timeout)
         except http.RequestException as exc:
             self._log(f"request failed: {exc}")
             return None, None, False
-        if getattr(session, "gateway_fallbacks", 0) != fallbacks:
-            self._log(
-                f"gateway could not poll ({session.last_gateway_failure}); "
-                "used the session route instead"
-            )
-
         if resp.status_code == 304:
             if cached:
                 return cached[1], cached[0], True
@@ -743,26 +728,94 @@ class AisClient:
         back with an identical ETag. Callers use that to let one request answer
         for several applications instead of asking the same question N times.
         """
-        data, etag, _from_cache = self._get_json_meta(
-            self.days_url(schedule_id, facility_id),
-            referer=self.appointment_url(schedule_id),
-            poll=True,
-        )
-        if data is None:
-            return None, None
-        if not isinstance(data, list):
-            self._log(f"unexpected days payload for facility {facility_id}: {data!r}"[:160])
-            return None, None
-        days: List[date] = []
-        for item in data:
-            raw = item.get("date") if isinstance(item, dict) else None
-            if not raw:
-                continue
+        gateway = self.session.poll_gateway
+        session_error = None
+        for route in ((None, gateway) if gateway is not None else (None,)):
             try:
-                days.append(datetime.strptime(raw, "%Y-%m-%d").date())
+                days, etag = self._read_calendar(schedule_id, facility_id, gateway=route)
+            except SessionExpired as exc:
+                session_error = exc
+            else:
+                if days is not None:  # a valid empty calendar also ends the lookup
+                    return days, etag
+        if session_error is not None:
+            raise session_error
+        return None, None
+
+    def _read_calendar(
+        self, schedule_id: str, facility_id: int, *, gateway: Optional[http.Gateway],
+    ) -> Tuple[Optional[List[date]], Optional[str]]:
+        route = "gateway" if gateway is not None else "direct"
+        url = self.days_url(schedule_id, facility_id)
+        cache_key = (route, url)
+        headers = self._json_headers(self.appointment_url(schedule_id))
+        with self._etag_lock:
+            cached = self._etag_cache.get(cache_key)
+        if cached is not None:
+            headers["If-None-Match"] = cached[0]
+
+        if gateway is not None:
+            options: dict = {"gateway": gateway}
+        else:
+            # An explicitly empty proxy URL suppresses the session's SOCKS
+            # proxy and any proxy inherited from the environment.
+            options = {"proxies": {"all": ""}}
+            if self.session.poll_gateway is not None:
+                options["attempts"] = 1
+
+        started = time.perf_counter()
+        status = None
+        outcome = "request failed"
+        try:
+            response = self.session.get(url, headers=headers, timeout=self.timeout,
+                                        allow_redirects=False, **options)
+            status = response.status_code
+            if status == 304:
+                if cached is None:
+                    outcome = "invalid response: no cached calendar"
+                    return None, None
+                etag, days = cached
+                outcome = f"{len(days)} date(s), revalidated"
+                return days.copy(), etag
+            if status == 401:
+                outcome = "session no longer valid"
+                raise SessionExpired(
+                    "the AIS session was rejected (HTTP 401); re-authenticating on the next sweep"
+                )
+            if status != 200:
+                return None, None
+
+            try:
+                data = response.json()
+                if not isinstance(data, list) or any(
+                    not isinstance(item, dict) or not isinstance(item.get("date"), str)
+                    for item in data
+                ):
+                    raise ValueError("expected a list of dates")
+                days = sorted(datetime.strptime(item["date"], "%Y-%m-%d").date() for item in data)
             except ValueError:
-                self._log(f"skipping unparseable date {raw!r}")
-        return sorted(days), etag
+                with self._etag_lock:
+                    self._etag_cache.pop(cache_key, None)
+                outcome = "invalid calendar response"
+                return None, None
+
+            etag = response.headers.get("ETag")
+            with self._etag_lock:
+                if etag:
+                    self._etag_cache[cache_key] = (etag, days.copy())
+                else:
+                    self._etag_cache.pop(cache_key, None)
+            outcome = f"{len(days)} date(s)"
+            return days, etag
+        except http.RequestException as exc:
+            status = getattr(exc.response, "status_code", None) or None
+            outcome = type(exc).__name__
+            return None, None
+        finally:
+            self._log(
+                f"days.json for schedule {schedule_id}, {consulate_name(facility_id)} "
+                f"route={route} HTTP {status or 'n/a'}: {outcome} ({time.perf_counter() - started:.3f}s)"
+            )
 
     def get_available_times(
         self, schedule_id: str, facility_id: int, day: date
