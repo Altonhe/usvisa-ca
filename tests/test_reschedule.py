@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.ais_client import AisClient, Schedule, Slot
+from app.ais_client import AisClient, CalendarDays, Schedule, Slot
 from app.config import (Account, Application, Config, DashboardConfig, Group,
                         Target, TelegramConfig)
 from app.htmlutil import Page
@@ -128,6 +128,8 @@ def test_empty_date_checks_next_candidate_without_an_attempted_alert(tmp_path, m
     schedule = reschedule()
     earlier, next_day = date(2027, 1, 15), date(2027, 2, 1)
     lookups, posts, alerts = [], [], []
+    logs = []
+    worker.log = logs.append
 
     def times(schedule_id, facility_id, day):
         lookups.append(day)
@@ -146,10 +148,15 @@ def test_empty_date_checks_next_candidate_without_an_attempted_alert(tmp_path, m
     monkeypatch.setattr(client.session, "post", post)
     monkeypatch.setattr(worker.notifier, "slot_found", lambda *args, **kwargs: alerts.append(kwargs))
 
-    sweep(worker, account, client, schedule, [earlier, earlier, next_day, date(2027, 4, 1)])
+    days = CalendarDays(
+        [earlier, earlier, next_day, date(2027, 4, 1)], {earlier: False, next_day: True},
+    )
+    sweep(worker, account, client, schedule, days)
 
     assert lookups == [earlier, earlier, next_day] + ([] if next_times else [next_day])
     assert alerts == []
+    assert any(f"@ {earlier}: business_day=false" in line for line in logs)
+    assert any(f"@ {next_day}: business_day=true" in line for line in logs)
     status = worker.store.snapshot()["accounts"][0]["applications"][0]
     if next_times:
         assert [p["appointments[consulate_appointment][date]"] for p in posts] == [next_day.isoformat()]

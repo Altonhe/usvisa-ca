@@ -94,6 +94,12 @@ class Link:
 class Page(HTMLParser):
     """Parsed view of one HTML response."""
 
+    _notice_tags = {"aside", "div", "li", "p", "section", "span", "ul"}
+    _notice_markers = {
+        "alert", "alert-box", "error", "error-message", "error-messages", "flash",
+        "flash-message", "notice", "notification", "warning",
+    }
+
     def __init__(self, html: str, base_url: str = "", used_proxy: Optional[bool] = None):
         super().__init__(convert_charrefs=True)
         self.base_url = base_url
@@ -108,6 +114,7 @@ class Page(HTMLParser):
         # server decides to render it.
         self.captcha_hosts: List[Dict[str, str]] = []
         self.title = ""
+        self.site_notices: List[str] = []
 
         self._form_stack: List[Form] = []
         self._a_href: Optional[str] = None
@@ -117,6 +124,9 @@ class Page(HTMLParser):
         self._select: Optional[Field] = None
         self._skip_depth = 0
         self._text_parts: List[str] = []
+        self._notice_tag: Optional[str] = None
+        self._notice_depth = 0
+        self._notice_parts: List[str] = []
 
         self.feed(html)
         self.close()
@@ -145,6 +155,18 @@ class Page(HTMLParser):
         if tag in ("script", "style", "noscript"):
             self._skip_depth += 1
             return
+
+        if not self._skip_depth and tag in self._notice_tags:
+            if tag == self._notice_tag:
+                self._notice_depth += 1
+            elif self._notice_tag is None:
+                markers = (a.get("class") or "").split() + [(a.get("id") or "")]
+                if a.get("role") == "alert" or any(
+                    marker in self._notice_markers or marker.startswith(("alert-", "flash-", "flash_"))
+                    for marker in markers
+                ):
+                    self._notice_tag = tag
+                    self._notice_depth = 1
 
         if tag == "meta":
             name = a.get("name") or a.get("property")
@@ -207,6 +229,10 @@ class Page(HTMLParser):
         if tag in ("script", "style", "noscript"):
             self._skip_depth = max(0, self._skip_depth - 1)
             return
+        if not self._skip_depth and tag == self._notice_tag:
+            self._notice_depth -= 1
+            if not self._notice_depth:
+                self._finish_notice()
         if tag == "form" and self._form_stack:
             self.forms.append(self._form_stack.pop())
         elif tag == "a" and self._a_href is not None:
@@ -223,6 +249,8 @@ class Page(HTMLParser):
         if self._skip_depth:
             return
         self._text_parts.append(data)
+        if self._notice_tag is not None:
+            self._notice_parts.append(data)
         if self._a_href is not None:
             self._a_text.append(data)
         if self._in_title:
@@ -233,6 +261,15 @@ class Page(HTMLParser):
         # Flush unbalanced <form> tags so nothing is lost on sloppy markup.
         while self._form_stack:
             self.forms.append(self._form_stack.pop())
+        self._finish_notice()
+
+    def _finish_notice(self) -> None:
+        text = " ".join(" ".join(self._notice_parts).split())
+        if text:
+            self.site_notices.append(text)
+        self._notice_tag = None
+        self._notice_depth = 0
+        self._notice_parts.clear()
 
     def _orphan_form(self) -> Form:
         for f in self.forms:

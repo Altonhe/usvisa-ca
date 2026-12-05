@@ -38,8 +38,8 @@ from html import unescape
 from itertools import count
 from pathlib import Path
 from queue import Queue
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
-from urllib.parse import urlencode, urlsplit
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple, Union
+from urllib.parse import urlencode, urljoin, urlsplit
 
 from . import httpclient as http
 
@@ -61,6 +61,17 @@ FACILITY_KEY = "appointments[consulate_appointment][facility_id]"
 DATE_KEY = "appointments[consulate_appointment][date]"
 TIME_KEY = "appointments[consulate_appointment][time]"
 SITE_TIME_RE = re.compile(r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?", re.ASCII)
+BOOKING_HINT_RE = re.compile(
+    r"\b(?:no longer available|not available|already taken|no (?:available )?time slots|"
+    r"invalid (?:appointment|date|time|session|authenticity token)|session (?:expired|no longer valid)|"
+    r"(?:scheduling|rescheduling) limit|too many requests|access denied|"
+    r"successfully scheduled|appointment is confirmed)\b", re.I,
+)
+SENSITIVE_NOTICE_RE = re.compile(
+    r"\b(?:authenticity_token|_yatri_session|g-recaptcha-response|csrf[_-]token|"
+    r"set-cookie|authorization|password|token)\s*[:=]", re.I,
+)
+NOTICE_EMAIL_RE = re.compile(r"[\w.+-]+@[\w.-]+\.[a-z]{2,}", re.I)
 
 
 def _usable_time(value) -> bool:
@@ -77,6 +88,48 @@ def _response_page(response: http.Response) -> Page:
     used_proxy = getattr(response, "infos", {}).get(http.CurlInfo.USED_PROXY)
     return Page(response.text, base_url=response.url,
                 used_proxy=None if used_proxy is None else bool(used_proxy))
+
+
+def _booking_site_notices(page: Page) -> List[str]:
+    notices = page.site_notices.copy()
+    if page.html.lstrip().startswith("{"):
+        try:
+            data = json.loads(page.html)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            for name in ("error", "errors", "message", "alert", "notice"):
+                value = data.get(name)
+                entries = value if isinstance(value, list) else [value]
+                notices.extend(entry for entry in entries if isinstance(entry, str))
+    if not notices:
+        notices = BOOKING_HINT_RE.findall(page.text)
+    safe = []
+    for notice in dict.fromkeys(notices):
+        line = " ".join(notice.split())
+        if not line:
+            continue
+        if SENSITIVE_NOTICE_RE.search(line):
+            safe.append("[redacted notice]")
+        else:
+            safe.append(NOTICE_EMAIL_RE.sub("[email]", line)[:240])
+        if len(safe) == 3:
+            break
+    return safe
+
+
+def _booking_redirect_url(base: str, location: str) -> str:
+    try:
+        parts = urlsplit(urljoin(base, location))
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return "[invalid destination]"
+        authority = parts.hostname
+        if parts.port is not None:
+            authority += f":{parts.port}"
+        query = "?[redacted]" if parts.query else ""
+        return f"{parts.scheme}://{authority}{parts.path}{query}"
+    except ValueError:
+        return "[invalid destination]"
 
 
 @dataclass
@@ -186,6 +239,22 @@ class Slot:
     def __str__(self) -> str:
         stamp = f"{self.day} {self.time}".strip()
         return f"{self.consulate} @ {stamp}"
+
+
+class CalendarDays(list[date]):
+    """Dates with the business_day flags from the same AIS response."""
+
+    def __init__(self, days: Iterable[date], business_days: Dict[date, Any]) -> None:
+        super().__init__(days)
+        self.business_days = business_days.copy()
+
+    def copy(self) -> CalendarDays:
+        return CalendarDays(self, self.business_days)
+
+    def business_day_label(self, day: date) -> str:
+        if day not in self.business_days:
+            return "missing"
+        return json.dumps(self.business_days[day], separators=(",", ":"))
 
 
 class AisClient:
@@ -697,16 +766,28 @@ class AisClient:
         try:
             if self.landing_url:
                 found = appointments_by_schedule(
-                    self._get_page(self.landing_url).html
+                    self._read_confirmation_page(schedule_id, self.landing_url).html
                 ).get(schedule_id)
                 if found:
                     return found
-            page = self._get_page(self.continue_actions_url(schedule_id))
+            page = self._read_confirmation_page(schedule_id, self.continue_actions_url(schedule_id))
         except (http.RequestException, AisError) as exc:
             self._log(f"could not re-read schedule {schedule_id}: {exc}")
             return None
         m = CONSULAR_APPT_RE.search(page.text)
         return m.group(1) if m else None
+
+    def _read_confirmation_page(self, schedule_id: str, url: str) -> Page:
+        page = self._get_page(url)
+        transport = self._booking_transport.get()
+        if transport is not None:
+            notices = _booking_site_notices(page)
+            if notices:
+                self._log(
+                    f"booking readback for schedule {schedule_id} route={transport[0]}: "
+                    f"site_message={json.dumps(notices, ensure_ascii=False)}"
+                )
+        return page
 
 
     # -- availability ----------------------------------------------------
@@ -792,7 +873,14 @@ class AisClient:
                     for item in data
                 ):
                     raise ValueError("expected a list of dates")
-                days = sorted(datetime.strptime(item["date"], "%Y-%m-%d").date() for item in data)
+                dates = []
+                business_days = {}
+                for item in data:
+                    day = datetime.strptime(item["date"], "%Y-%m-%d").date()
+                    dates.append(day)
+                    if "business_day" in item:
+                        business_days.setdefault(day, item["business_day"])
+                days = CalendarDays(sorted(dates), business_days)
             except ValueError:
                 with self._etag_lock:
                     self._etag_cache.pop(cache_key, None)
@@ -934,6 +1022,12 @@ class AisClient:
         if data is None:
             return None
         fields = ("available_times", "business_times")
+        if isinstance(data, dict):
+            values = " ".join(
+                f"{field}={json.dumps(data[field], separators=(',', ':')) if field in data else 'missing'}"
+                for field in fields
+            )
+            self._log(f"{label} payload: {values}")
         if (
             not isinstance(data, dict)
             or not any(field in data for field in fields)
@@ -1154,6 +1248,15 @@ class AisClient:
 
         snapshot = self._session_snapshot()
         routes = self._routes()
+        missing_form_reason = "no cached form"
+        if warmed is None:
+            with self._prewarm_lock:
+                cached = self._prewarmed.get(slot.schedule_id)
+            if cached is not None:
+                missing_form_reason = (
+                    "cached form not selected" if cached.is_fresh(self._booking_prewarm_ttl)
+                    else self._prewarm_expiry(cached)
+                )
         self._log(f"booking for schedule {slot.schedule_id}: target {slot} for both routes")
 
         def submit(route: str, proxy: str) -> bool:
@@ -1163,14 +1266,15 @@ class AisClient:
                 with http.urgent(), self._route_session(proxy, snapshot) as session:
                     token = self._booking_transport.set((route, session))
                     try:
-                        if (warmed is not None
-                                and warmed.schedule_id == slot.schedule_id
-                                and warmed.is_fresh(self._booking_prewarm_ttl)
-                                and warmed.source_proxy == proxy
-                                and warmed.source_user_agent == session.headers.get("User-Agent", "")
-                                and warmed.source_cookies == _cookie_state(session.cookies)):
+                        reason = (
+                            self._prewarm_miss_reason(slot, warmed, proxy, session)
+                            if warmed is not None else missing_form_reason
+                        )
+                        if reason is None:
                             booked = self._book_prewarmed_form(slot, warmed, dry_run)
                         else:
+                            self._log(f"booking prewarm miss for schedule {slot.schedule_id} "
+                                      f"route={route}: {reason}")
                             booked = self._book_fresh_form(slot, dry_run, 1, 0.0)
                         outcome = "dry run" if dry_run else "confirmed" if booked else "unconfirmed"
                         return booked
@@ -1190,6 +1294,26 @@ class AisClient:
             results = [submission.result() for submission in submissions]
         return any(results)
 
+    def _prewarm_expiry(self, warmed: PrewarmedForm) -> str:
+        return f"form expired (age {warmed.age():.1f}s, TTL {self._booking_prewarm_ttl:g}s)"
+
+    def _prewarm_miss_reason(
+        self, slot: Slot, warmed: PrewarmedForm, proxy: str, session: http.Session,
+    ) -> Optional[str]:
+        if warmed.schedule_id != slot.schedule_id:
+            return "form belongs to a different schedule"
+        if not warmed.is_fresh(self._booking_prewarm_ttl):
+            return self._prewarm_expiry(warmed)
+        if warmed.source_proxy is None:
+            return "form source route unknown"
+        if warmed.source_proxy != proxy:
+            return "form was fetched on a different route"
+        if warmed.source_user_agent != session.headers.get("User-Agent", ""):
+            return "user agent changed"
+        if warmed.source_cookies != _cookie_state(session.cookies):
+            return "session cookies changed"
+        return None
+
     def _book_prewarmed_form(
         self, slot: Slot, warmed: PrewarmedForm, dry_run: bool, speculative: bool = False,
         *, retry_attempts: int = 1, retry_delay: float = 0.0,
@@ -1207,9 +1331,11 @@ class AisClient:
         naming an unavailable time cannot be established without sending one.
         Parallel submissions resolve the time first and never try a guess.
         """
+        transport = self._booking_transport.get()
+        route_label = f" route={transport[0]}" if transport is not None else ""
         self._log(
             f"booking with prewarmed form for schedule {slot.schedule_id} "
-            f"(form age {warmed.age():.1f}s)"
+            f"(form age {warmed.age():.1f}s){route_label}"
         )
         payload = dict(warmed.payload)
         payload[FACILITY_KEY] = str(slot.facility_id)
@@ -1228,12 +1354,12 @@ class AisClient:
             )
             attempt = dict(payload)
             attempt[TIME_KEY] = guess
-            with self._log_booking_step(slot, "speculative POST"):
-                slot.post_attempted = True
-                resp = self._post_prewarmed(attempt, warmed)
+            resp, page = self._post_booking_request(
+                slot, lambda: self._post_prewarmed(attempt, warmed), step="speculative POST",
+            )
             slot.time = guess
             with self._log_booking_step(slot, "confirmation"):
-                confirmed = self._confirm_booking(slot, resp, Page(resp.text, base_url=resp.url))
+                confirmed = self._confirm_booking(slot, resp, page)
             if confirmed:
                 self.invalidate_prewarm(slot.schedule_id)
                 return True
@@ -1243,7 +1369,8 @@ class AisClient:
         if not self._resolve_booking_time(slot, retry_attempts, retry_delay, remember=True):
             return False
         if not warmed.is_fresh(self._booking_prewarm_ttl):
-            self._log(f"prewarmed form expired for schedule {slot.schedule_id}; fetching it again")
+            self._log(f"booking prewarm miss for schedule {slot.schedule_id}{route_label}: "
+                      f"{self._prewarm_expiry(warmed)}")
             return self._book_fresh_form(slot, dry_run, retry_attempts, retry_delay)
         payload[TIME_KEY] = slot.time
 
@@ -1364,11 +1491,50 @@ class AisClient:
             form.action, payload, page, allow_redirects=self._booking_transport.get() is None,
         ))
 
+    def _post_booking_request(
+        self, slot: Slot, post: Callable[[], http.Response], *, step: str = "POST",
+    ) -> Tuple[http.Response, Page]:
+        try:
+            with self._log_booking_step(slot, step):
+                slot.post_attempted = True
+                response = post()
+        except http.RequestException as exc:
+            page = _response_page(exc.response) if exc.response is not None else None
+            self._log_booking_response(slot, exc.response, page, error=type(exc).__name__)
+            raise
+
+        page = _response_page(response)
+        self._log_booking_response(slot, response, page)
+        return response, page
+
+    def _log_booking_response(
+        self, slot: Slot, response: Optional[http.Response], page: Optional[Page], *, error: str = "",
+    ) -> None:
+        transport = self._booking_transport.get()
+        route = transport[0] if transport is not None else "session"
+        history = getattr(response, "history", None) or []
+        redirects = []
+        for hop in [*history, response]:
+            status = getattr(hop, "status_code", 0) or 0
+            headers = getattr(hop, "headers", None) or {}
+            location = headers.get("Location") or headers.get("location")
+            if 300 <= status < 400 and location:
+                redirects.append(f"{status} -> {_booking_redirect_url(hop.url, location)}")
+        status = getattr(response, "status_code", 0) or "n/a"
+        followed = getattr(response, "redirect_count", len(history))
+        destination = getattr(response, "url", "")
+        final_url = _booking_redirect_url("", destination) if destination else "none"
+        notices = _booking_site_notices(page) if page is not None else []
+        failure = f" error={error}" if error else ""
+        self._log(
+            f"booking POST response for schedule {slot.schedule_id} route={route} HTTP {status}{failure} "
+            f"redirects={json.dumps(redirects)} followed={followed} final_url={final_url} "
+            f"site_message={json.dumps(notices, ensure_ascii=False)}"
+        )
+
     def _submit_booking(self, slot: Slot, post: Callable[[], http.Response]) -> bool:
         try:
-            with self._log_booking_step(slot, "POST"):
-                slot.post_attempted = True
-                resp = post()
+            resp, page = self._post_booking_request(slot, post)
         except http.RequestException:
             if self._booking_transport.get() is not None:
                 with self._log_booking_step(slot, "confirmation after POST error"):
@@ -1380,7 +1546,7 @@ class AisClient:
         finally:
             self.invalidate_prewarm(slot.schedule_id)
         with self._log_booking_step(slot, "confirmation"):
-            return self._confirm_booking(slot, resp, _response_page(resp))
+            return self._confirm_booking(slot, resp, page)
 
     def _confirm_booking(self, slot: Slot, resp, result: Page) -> bool:
         """Decide whether the POST actually moved the appointment."""
@@ -1408,7 +1574,7 @@ class AisClient:
                 return False
         self._log(
             f"booking outcome unclear (HTTP {resp.status_code}, landed on "
-            f"{resp.url}); treating as failure"
+            f"{_booking_redirect_url('', resp.url)}); treating as failure"
         )
         return False
 

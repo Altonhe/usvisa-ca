@@ -65,7 +65,7 @@ def test_second_call_revalidates_and_a_304_replays_the_cached_body(monkeypatch):
     c = client()
     seen = []
     responses = [
-        Resp(200, [{"date": "2027-07-29", "business_day": True}], etag=ETAG),
+        Resp(200, [{"date": "2027-07-29", "business_day": False}], etag=ETAG),
         Resp(304, etag=ETAG),
     ]
 
@@ -80,6 +80,7 @@ def test_second_call_revalidates_and_a_304_replays_the_cached_body(monkeypatch):
     assert seen[1]["If-None-Match"] == ETAG, "must revalidate once an ETag is known"
     assert second == first == [date(2027, 7, 29)], "304 must not look like no data"
     assert etag == ETAG
+    assert first.business_day_label(first[0]) == second.business_day_label(second[0]) == "false"
 
 
 def test_a_304_with_nothing_cached_is_not_invented_as_data(monkeypatch):
@@ -387,6 +388,63 @@ def test_both_routes_submit_the_first_valid_time_while_other_lookup_runs(monkeyp
     assert c.session.cookies.get("_yatri_session") == "signed-in"
     assert sorted(posts) == [("direct", "direct-token", winning_time),
                              ("socks5h", "socks5h-token", winning_time)]
+    misses = [line for line in logs if "booking prewarm miss" in line]
+    assert misses == ["booking prewarm miss for schedule 111 route=socks5h: "
+                      "form was fetched on a different route"]
+
+
+@pytest.mark.parametrize("stale_form", [False, True], ids=["cache-empty", "expired"])
+def test_dual_booking_logs_misses_post_status_redirects_and_readback(monkeypatch, stale_form):
+    logs, posts, readbacks = [], [], []
+    c = AisClient("a@example.com", "p", logger=logs.append,
+                  times_socks_proxy="socks5h://proxy.invalid:1080")
+    if stale_form:
+        warmed = _warm()
+        warmed.fetched_at -= 200
+        c._prewarmed["111"] = warmed
+
+    def open_form(schedule_id):
+        return Page('<form id="appointment-form" action="/submit"></form>',
+                    base_url=c.appointment_url(schedule_id))
+
+    def post(session, url, **kwargs):
+        assert kwargs["allow_redirects"] is False
+        if session.proxies:
+            posts.append("socks5h")
+            return Resp(422, text='{"error":"Invalid authenticity token."}')
+        posts.append("direct")
+        response = Resp(302, text="")
+        response.headers["Location"] = "/en-ca/niv/schedule/111/appointment?token=secret-query"
+        response.headers["Set-Cookie"] = "_yatri_session=secret-cookie"
+        return response
+
+    def readback(url, referer=""):
+        assert url == c.continue_actions_url("111")
+        readbacks.append(url)
+        return Page(
+            '<div role="alert"><div>The selected time slot is no longer available.</div>'
+            '<input type="hidden" name="authenticity_token" value="secret-form">'
+            '<script>secret-script</script></div><p>Consular Appointment: 1 August, 2027</p>'
+        )
+
+    monkeypatch.setattr(c, "open_appointment_page", open_form)
+    monkeypatch.setattr(c, "_get_page", readback)
+    monkeypatch.setattr(http.Session, "post", post)
+
+    assert c.book(Slot("111", 94, date(2027, 7, 29), "07:15"), dry_run=False) is False
+    assert sorted(posts) == ["direct", "socks5h"]
+    assert readbacks == [c.continue_actions_url("111")] * 2
+    reason = "form expired" if stale_form else "no cached form"
+    for route in posts:
+        assert any(f"booking prewarm miss for schedule 111 route={route}: {reason}" in line
+                   for line in logs)
+    assert any('route=direct HTTP 302 redirects=["302 -> https://ais.usvisa-info.com/'
+               'en-ca/niv/schedule/111/appointment?[redacted]"] followed=0' in line for line in logs)
+    assert any('route=socks5h HTTP 422' in line and
+               'site_message=["Invalid authenticity token."]' in line for line in logs)
+    assert any('booking readback for schedule 111 route=direct: '
+               'site_message=["The selected time slot is no longer available."]' in line for line in logs)
+    assert "secret-" not in "\n".join(logs)
 
 
 @pytest.mark.parametrize("dry_run, times", [(True, ["07:15"]), (False, [])])
@@ -436,6 +494,23 @@ def test_race_with_no_winner_distinguishes_empty_from_incomplete(monkeypatch, pr
     monkeypatch.setattr(c, "_read_available_times",
                         lambda s, f, d, session, **kw: proxy_result if session.proxies else [])
     assert c.get_available_times("111", 94, date(2027, 7, 29)) == expected
+
+
+def test_parallel_times_logs_raw_arrays_and_missing_fields(monkeypatch):
+    logs = []
+    c = AisClient("a@example.com", "p", logger=logs.append,
+                  times_socks_proxy="socks5://proxy.invalid:1080")
+
+    def json_meta(url, referer="", session=None):
+        payload = ({"business_times": None} if session.proxies else
+                   {"available_times": [None], "business_times": []})
+        return payload, None, False
+
+    monkeypatch.setattr(c, "_get_json_meta", json_meta)
+
+    assert c.get_available_times("111", 94, date(2027, 7, 29)) == []
+    assert any("direct HTTP payload: available_times=[null] business_times=[]" in line for line in logs)
+    assert any("socks5 HTTP payload: available_times=missing business_times=null" in line for line in logs)
 
 
 def test_speculative_skips_times_json_when_a_roster_is_remembered(monkeypatch):

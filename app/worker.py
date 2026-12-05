@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 from . import httpclient as http
-from .ais_client import (AisClient, AisError, LoginFailed, Schedule,
+from .ais_client import (AisClient, AisError, CalendarDays, LoginFailed, Schedule,
                          SessionExpired, Slot, TransientNetworkError,
                          parse_site_date)
 from .capsolver import CapSolver, CapSolverError
@@ -1387,6 +1387,11 @@ class Worker:
             for member in members:
                 if self._stop.is_set():
                     return
+                business_day = self._business_day_label(per_member_days[member], day)
+                self.log(
+                    f"[{account.name}] days.json candidate for schedule {member}, "
+                    f"{consulate_name(facility_id)} @ {day}: business_day={business_day}"
+                )
                 with http.urgent():
                     times = client.get_available_times(member, facility_id, day)
                 if times is None:
@@ -1534,6 +1539,7 @@ class Worker:
         )
 
         candidates: List[Slot] = []
+        candidate_calendars: Dict[int, List[date]] = {}
         best_overall: Optional[Tuple[date, int]] = None
 
         for i, facility_id in enumerate(target.consulates):
@@ -1573,6 +1579,7 @@ class Worker:
                 status.acceptable_count = len(acceptable)
                 if acceptable:
                     status.earliest_acceptable = acceptable[0]
+                    candidate_calendars[facility_id] = days
                     candidates.extend(
                         Slot(app.schedule_id, facility_id, day) for day in dict.fromkeys(acceptable)
                     )
@@ -1615,8 +1622,17 @@ class Worker:
             if self._stop.is_set():
                 return
             self.log(f"[{account.name}] {app.display_name}: MATCH {slot}")
+            business_day = self._business_day_label(candidate_calendars[slot.facility_id], slot.day)
+            self.log(
+                f"[{account.name}] days.json candidate for schedule {slot.schedule_id}, "
+                f"{slot}: business_day={business_day}"
+            )
             if not self._attempt_booking(account, client, app, slot, schedule):
                 return
+
+    @staticmethod
+    def _business_day_label(days: List[date], day: date) -> str:
+        return days.business_day_label(day) if isinstance(days, CalendarDays) else "unknown"
 
     @staticmethod
     def _booking_ceiling(schedule: Optional[Schedule]) -> Tuple[bool, Optional[date]]:
