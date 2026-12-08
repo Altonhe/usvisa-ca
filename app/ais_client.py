@@ -234,6 +234,7 @@ class Slot:
     time: str = ""
     no_time_slots: bool = field(default=False, init=False, repr=False, compare=False)
     post_attempted: bool = field(default=False, init=False, repr=False, compare=False)
+    aggressive_posts: int = field(default=0, init=False, repr=False, compare=False)
     confirmed_appointment: Optional[str] = field(default=None, init=False, repr=False, compare=False)
 
     @property
@@ -1238,6 +1239,7 @@ class AisClient:
         booking_tps: float = 1.0,
     ) -> bool:
         slot.no_time_slots = slot.post_attempted = False
+        slot.aggressive_posts = 0
         slot.confirmed_appointment = None
         if aggressive and not slot.time:
             proxy = warmed.source_proxy or ""
@@ -1264,7 +1266,7 @@ class AisClient:
         self._log(
             f"aggressive booking for schedule {slot.schedule_id} route={route}: {slot}; "
             f"{len(times)} candidates {times[0]}..{times[-1]}, skipping times.json, "
-            f"booking rate={booking_tps:g}/s, global rate={http.limiter.rate:g}/s"
+            f"booking_tps={booking_tps:g} POST(s)/s"
         )
         if dry_run:
             self._log("TEST MODE: stopping before aggressive booking POSTs")
@@ -1289,15 +1291,14 @@ class AisClient:
                 slot.confirmed_appointment = shown
                 stop.set()
 
-        def submit(candidate_time: str) -> None:
+        def submit(candidate_time: str) -> bool:
             if stop.is_set():
-                return
+                return False
             candidate = Slot(slot.schedule_id, slot.facility_id, slot.day, candidate_time)
             attempt = {**payload, TIME_KEY: candidate_time}
             with http.urgent(), self._route_session(proxy, snapshot) as session:
                 token = self._booking_transport.set((route, session))
                 try:
-                    slot.post_attempted = True
                     response, _ = self._post_booking_request(
                         candidate, lambda: self._post_prewarmed(attempt, warmed),
                         step=f"aggressive POST {candidate_time}",
@@ -1305,7 +1306,7 @@ class AisClient:
                 except http.RequestException:
                     # The POST logger recorded the error. A lost response can
                     # still mean the booking succeeded, so read back the date.
-                    return
+                    return True
                 finally:
                     self._booking_transport.reset(token)
             if response.status_code == 429:
@@ -1317,18 +1318,18 @@ class AisClient:
                         readback()
                 finally:
                     confirmation_lock.release()
+            return True
 
         try:
             with ThreadPoolExecutor(max_workers=len(times)) as pool:
                 submissions = []
                 for candidate_time in times:
-                    # The worker is normally urgent. Reserve each POST's slot
-                    # here so urgent transport does not charge it a second time.
+                    # Pace POSTs separately before using the urgent transport.
                     if not http.limiter.acquire_booking(booking_tps, stop) or stop.is_set():
                         break
                     submissions.append(pool.submit(submit, candidate_time))
-                for submission in submissions:
-                    submission.result()
+                slot.aggressive_posts = sum(submission.result() for submission in submissions)
+                slot.post_attempted = slot.aggressive_posts > 0
                 if slot.confirmed_appointment is None:
                     pool.submit(readback).result()
         finally:
@@ -1337,7 +1338,7 @@ class AisClient:
         confirmed = slot.confirmed_appointment is not None
         self._log(
             f"aggressive booking for schedule {slot.schedule_id} route={route}: "
-            f"target {slot.day}, readback {shown or 'unavailable'}, "
+            f"target {slot.day}, posted={slot.aggressive_posts}/{len(times)}, readback {shown or 'unavailable'}, "
             f"{'confirmed' if confirmed else 'unconfirmed'}"
         )
         return confirmed
@@ -1515,6 +1516,7 @@ class AisClient:
         retry_delay: float = 0.0,
     ) -> bool:
         slot.no_time_slots = slot.post_attempted = False
+        slot.aggressive_posts = 0
         slot.confirmed_appointment = None
         if self._times_socks_proxy:
             return self._book_both_routes(

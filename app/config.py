@@ -399,10 +399,8 @@ class Config:
     # giving up until the next full poll_interval.
     booking_retry_attempts: int = 3
     booking_retry_delay: float = 2.0
-    # Global cap on AIS requests per second across every account (they share
-    # one egress). Retries count against it, so they are spaced out too. The
-    # Normal confirmation and booking are exempt. Aggressive POSTs share the
-    # cap with polling. 0 = off.
+    # Shared cap on polling and regular AIS requests, including their retries.
+    # Urgent requests skip it and aggressive POSTs have a separate rate. 0 = off.
     max_requests_per_second: float = 1.0
     data_dir: Path = Path("data")
     locale: str = "en-ca"

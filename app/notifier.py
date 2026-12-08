@@ -126,12 +126,28 @@ class TelegramNotifier:
     def booked(
         self, account: str, application: str, consulate: str, day: date, time: str
     ) -> None:
+        when = (
+            f"When: <b>{day} {html.escape(time)}</b>"
+            if time else f"Date: <b>{day}</b>\nTime: see the appointment site"
+        )
         self.send(
             "\u2705 <b>Appointment booked</b>\n"
             f"Account: {html.escape(account)}\n"
             f"Application: {html.escape(application)}\n"
             f"Consulate: {html.escape(consulate)}\n"
-            f"When: <b>{day} {html.escape(time)}</b>"
+            f"{when}"
+        )
+
+    def aggressive_booking_unconfirmed(
+        self, account: str, application: str, consulate: str, day: date, posts: int,
+    ) -> None:
+        self.send(
+            "<b>Booking not confirmed</b>\n"
+            f"Account: {html.escape(account)}\n"
+            f"Application: {html.escape(application)}\n"
+            f"Consulate: {html.escape(consulate)}\n"
+            f"Target date: <b>{day}</b>\n"
+            f"Candidate times submitted: {posts}"
         )
 
     def booking_failed(

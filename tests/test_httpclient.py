@@ -264,9 +264,9 @@ def test_urgent_requests_skip_the_rate_limit():
     assert getattr(http._urgent, "depth", 0) == 0
 
 
-@pytest.mark.parametrize("global_rate,booking_tps,interval", [(5, 1, 1.0), (1, 5, 1.0), (0, 2.5, 0.4)])
-def test_booking_respects_both_rate_limits_even_in_urgent_context(monkeypatch, global_rate, booking_tps, interval):
-    limiter = http.RateLimiter(rate=global_rate)
+@pytest.mark.parametrize("polling_rate,booking_tps", [(5, 1), (1, 5), (0, 2.5)])
+def test_booking_uses_its_own_rate_even_with_polling_and_urgent_requests(monkeypatch, polling_rate, booking_tps):
+    limiter = http.RateLimiter(rate=polling_rate)
     now = 10.0
 
     class StopEvent(threading.Event):
@@ -277,10 +277,12 @@ def test_booking_respects_both_rate_limits_even_in_urgent_context(monkeypatch, g
 
     monkeypatch.setattr(http.time, "monotonic", lambda: now)
     stop = StopEvent()
+    assert limiter.acquire() == 0.0
     with http.urgent():
         assert limiter.acquire_booking(booking_tps, stop)
+        assert now == 10.0
         assert limiter.acquire_booking(booking_tps, stop)
-    assert now == pytest.approx(10.0 + interval)
+    assert now == pytest.approx(10.0 + 1.0 / booking_tps)
 
 
 def test_waiting_for_booking_tps_does_not_hold_up_polling(monkeypatch):

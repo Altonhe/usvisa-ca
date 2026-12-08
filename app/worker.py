@@ -1729,7 +1729,7 @@ class Worker:
         # message still reports what was attempted, just a moment later.
         started = time.perf_counter()
         try:
-            with http.urgent():  # booking races other people: no rate limit
+            with http.urgent():  # aggressive POSTs apply their own limit
                 ok = self._book(client, app, slot)
         except AisError as exc:
             self.log(
@@ -1797,6 +1797,14 @@ class Worker:
                 account.name,
                 app.schedule_id,
                 message=f"test mode: would book {slot}",
+            )
+        elif slot.aggressive_posts:
+            self.notifier.aggressive_booking_unconfirmed(
+                account.name, app.display_name, slot.consulate, slot.day, slot.aggressive_posts,
+            )
+            self.store.update_application(
+                account.name, app.schedule_id,
+                message=f"booking not confirmed after {slot.aggressive_posts} candidate POSTs",
             )
         elif slot.post_attempted:
             self.notifier.slot_found(

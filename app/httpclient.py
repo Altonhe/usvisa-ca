@@ -59,10 +59,9 @@ def site_replied(status: int) -> bool:
 
 
 class RateLimiter:
-    """Process-wide cap on AIS requests per second, shared by every account.
+    """Independent process-wide rates for regular AIS traffic and booking POSTs.
 
-    Every account leaves through the same egress, so the site sees their
-    combined rate: the cap is global, not per session. Each caller reserves
+    Each rate is shared by every account. A regular request reserves
     the next free slot under a short lock and sleeps outside it, so parallel
     pollers queue up one ``1/rate`` apart instead of firing together. Retries
     take a slot too, which is what spaces them out.
@@ -76,6 +75,7 @@ class RateLimiter:
     def __init__(self, rate: float = 0.0) -> None:
         self._lock = threading.Lock()
         self._next = 0.0
+        self._booking_lock = threading.Lock()
         self._next_booking = 0.0
         self.rate = 0.0
         self.configure(rate)
@@ -98,21 +98,15 @@ class RateLimiter:
         return wait
 
     def acquire_booking(self, booking_tps: float, stop: threading.Event) -> bool:
-        """Take both a booking and a global slot, unless the batch stops first."""
+        """Wait for a booking POST slot without consuming a regular slot."""
         booking_interval = 1.0 / booking_tps
         while not stop.is_set():
-            with self._lock:
+            with self._booking_lock:
                 now = time.monotonic()
-                global_rate = self.rate
-                global_slot = self._next if global_rate > 0 else now
-                wait = max(self._next_booking, global_slot) - now
+                wait = self._next_booking - now
                 if wait <= 0:
                     self._next_booking = now + booking_interval
-                    if global_rate > 0:
-                        self._next = now + 1.0 / global_rate
                     return True
-            # Check both limits again after waking so a booking waiting for
-            # its own slot doesn't reserve idle time on the global limiter.
             stop.wait(min(wait, threading.TIMEOUT_MAX))
         return False
 

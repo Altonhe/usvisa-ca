@@ -234,8 +234,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if config.max_requests_per_second > 0:
         _print(
             f"rate limit: at most {config.max_requests_per_second:g} AIS "
-            "request(s)/s while polling and during aggressive booking"
+            "request(s)/s for polling and regular traffic"
         )
+    if config.aggressive_booking:
+        _print(f"rate limit: at most {config.booking_tps:g} aggressive booking POST(s)/s")
 
     if args.once:
         _print("\nrunning a single sweep\n")

@@ -111,8 +111,8 @@ speculative_booking: false
 # send up to 17 candidate times from 07:30 through 11:30. Stop sending new
 # POSTs once readback confirms the date.
 aggressive_booking: false
-# Maximum aggressive booking POSTs per second across all accounts. The global
-# max_requests_per_second cap also applies when enabled. Fractions are allowed.
+# Maximum aggressive booking POSTs per second across all accounts, separate
+# from max_requests_per_second. Fractions are allowed.
 booking_tps: 1
 
 # --- Adaptive polling -------------------------------------------------------
@@ -142,11 +142,9 @@ active_hours: []
 booking_retry_attempts: 3
 booking_retry_delay: 2
 
-# Global cap on AIS requests per second, across every account (they share one
-# egress). Polling, discovery, prewarm and every retry wait for a slot, so a
-# failing request is retried at most this fast. Once a bookable day is seen,
-# normal confirm / times.json / booking requests skip the queue. Aggressive
-# booking POSTs still count toward the limit. 0 = no limit.
+# Shared cap on AIS polling, discovery, prewarm and other regular requests,
+# including their retries. Urgent requests skip this queue, and aggressive
+# booking POSTs use booking_tps. 0 disables the regular request limit.
 max_requests_per_second: 1
 
 # --- Network egress ---------------------------------------------------------

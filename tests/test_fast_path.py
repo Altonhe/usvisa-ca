@@ -619,6 +619,7 @@ def test_aggressive_booking_posts_each_candidate_in_parallel_then_reads_back(mon
     assert sorted(posted) == expected
     assert readbacks == [c.continue_actions_url("111")]
     assert slot.post_attempted
+    assert slot.aggressive_posts == 17
     assert slot.confirmed_appointment == (shown if confirmed else None)
     assert slot.time == ""
     assert c.peek_prewarmed("111", 120) is None
@@ -627,6 +628,8 @@ def test_aggressive_booking_posts_each_candidate_in_parallel_then_reads_back(mon
     assert any("HTTP n/a error=Timeout" in line and line.endswith("07:30") for line in responses)
     assert any('HTTP 422' in line and 'site_message=["Time no longer available"]' in line
                and line.endswith("11:30") for line in responses)
+    assert any("booking_tps=1 POST(s)/s" in line for line in logs)
+    assert any("posted=17/17" in line for line in logs)
 
 
 @pytest.mark.parametrize("status", [302, 429])
@@ -662,6 +665,7 @@ def test_aggressive_booking_uses_rate_limit_and_stops_pending_posts(monkeypatch,
         assert c.book_prewarmed(slot, warmed, aggressive=True, dry_run=False) is (status == 302)
     assert 1 <= len(reservations) <= 2
     assert posts == ["07:30"]
+    assert slot.aggressive_posts == 1
     assert readbacks == ["111"]
 
 
