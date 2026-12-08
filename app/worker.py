@@ -1679,6 +1679,8 @@ class Worker:
                 speculative=self.config.speculative_booking,
                 retry_attempts=self.config.booking_retry_attempts,
                 retry_delay=self.config.booking_retry_delay,
+                aggressive=self.config.aggressive_booking,
+                booking_tps=self.config.booking_tps,
             )
         return client.book(
             slot,
@@ -1769,7 +1771,7 @@ class Worker:
                 booked_for=slot.day,
                 booked_time=slot.time,
                 booked_consulate=slot.consulate,
-                current_appointment=client.current_appointment(app.schedule_id),
+                current_appointment=slot.confirmed_appointment or client.current_appointment(app.schedule_id),
                 message="booked",
             )
             self.log(f"[{account.name}] BOOKED {slot} for {app.display_name}")

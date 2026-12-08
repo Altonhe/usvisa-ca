@@ -76,6 +76,7 @@ class RateLimiter:
     def __init__(self, rate: float = 0.0) -> None:
         self._lock = threading.Lock()
         self._next = 0.0
+        self._next_booking = 0.0
         self.rate = 0.0
         self.configure(rate)
 
@@ -95,6 +96,25 @@ class RateLimiter:
         if wait > 0:
             time.sleep(wait)
         return wait
+
+    def acquire_booking(self, booking_tps: float, stop: threading.Event) -> bool:
+        """Take both a booking and a global slot, unless the batch stops first."""
+        booking_interval = 1.0 / booking_tps
+        while not stop.is_set():
+            with self._lock:
+                now = time.monotonic()
+                global_rate = self.rate
+                global_slot = self._next if global_rate > 0 else now
+                wait = max(self._next_booking, global_slot) - now
+                if wait <= 0:
+                    self._next_booking = now + booking_interval
+                    if global_rate > 0:
+                        self._next = now + 1.0 / global_rate
+                    return True
+            # Check both limits again after waking so a booking waiting for
+            # its own slot doesn't reserve idle time on the global limiter.
+            stop.wait(min(wait, threading.TIMEOUT_MAX))
+        return False
 
 
 _urgent = threading.local()

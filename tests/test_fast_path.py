@@ -572,6 +572,123 @@ def test_speculative_is_inert_without_a_remembered_roster(monkeypatch):
     assert calls["times"] == 1, "no roster means no guess, so times.json is required"
 
 
+@pytest.mark.parametrize("shown,confirmed", [("29 July, 2027", True), ("1 August, 2027", False), ("unknown", False)])
+def test_aggressive_booking_posts_each_candidate_in_parallel_then_reads_back(monkeypatch, shown, confirmed):
+    c = client()
+    logs = []
+    posted = []
+    readbacks = []
+    c._times_socks_proxy = "socks5h://other.example:1080"
+    warmed = _warm()
+    warmed.source_proxy = ""
+    warmed.source_user_agent = c.session.headers["User-Agent"]
+    warmed.source_cookies = frozenset()
+    c._prewarmed["111"] = warmed
+    expected = [
+        "07:30", "07:45", "08:00", "08:15", "08:30", "08:45", "09:00", "09:15", "09:30",
+        "09:45", "10:00", "10:15", "10:30", "10:45", "11:00", "11:15", "11:30",
+    ]
+    simultaneous = Barrier(len(expected), timeout=10)
+
+    def fake_post(session, url, *, data, headers, allow_redirects, **kwargs):
+        assert allow_redirects is False
+        assert c._booking_transport.get() == ("direct", session)
+        assert headers["X-CSRF-Token"] == "tok"
+        assert data["appointments[consulate_appointment][date]"] == "2027-07-29"
+        assert data["appointments[consulate_appointment][facility_id]"] == "94"
+        candidate = data["appointments[consulate_appointment][time]"]
+        posted.append(candidate)
+        simultaneous.wait()
+        if candidate == "07:30":
+            raise http.Timeout("POST response lost")
+        return Resp(422, text='<div role="alert">Time no longer available</div>')
+
+    def readback(url):
+        assert sorted(posted) == expected
+        readbacks.append(url)
+        return Page(f"<p>Consular Appointment: {shown}</p>", base_url=url)
+
+    monkeypatch.setattr(c, "_log", logs.append)
+    monkeypatch.setattr(c, "_get_page", readback)
+    monkeypatch.setattr(c, "get_available_times", lambda *a: pytest.fail("unexpected times.json"))
+    monkeypatch.setattr(http.Session, "post", fake_post)
+    monkeypatch.setattr(http.limiter, "acquire_booking", lambda *a: True)
+    slot = Slot("111", 94, date(2027, 7, 29))
+
+    assert c.book_prewarmed(slot, warmed, aggressive=True, dry_run=False) is confirmed
+    assert sorted(posted) == expected
+    assert readbacks == [c.continue_actions_url("111")]
+    assert slot.post_attempted
+    assert slot.confirmed_appointment == (shown if confirmed else None)
+    assert slot.time == ""
+    assert c.peek_prewarmed("111", 120) is None
+    responses = [line for line in logs if "booking POST response" in line]
+    assert len(responses) == len(expected)
+    assert any("HTTP n/a error=Timeout" in line and line.endswith("07:30") for line in responses)
+    assert any('HTTP 422' in line and 'site_message=["Time no longer available"]' in line
+               and line.endswith("11:30") for line in responses)
+
+
+@pytest.mark.parametrize("status", [302, 429])
+def test_aggressive_booking_uses_rate_limit_and_stops_pending_posts(monkeypatch, status):
+    c = client()
+    warmed = _warm()
+    warmed.source_proxy = ""
+    warmed.source_user_agent = c.session.headers["User-Agent"]
+    warmed.source_cookies = frozenset()
+    posts, reservations, readbacks = [], [], []
+
+    def reserve(booking_tps, stop):
+        assert booking_tps == 1.0
+        reservations.append(1)
+        if len(reservations) > 1:
+            assert stop.wait(5)
+        return not stop.is_set()
+
+    def post(session, url, *, data, **kwargs):
+        posts.append(data["appointments[consulate_appointment][time]"])
+        return Resp(status)
+
+    def current_appointment(schedule_id):
+        readbacks.append(schedule_id)
+        return "29 July, 2027" if status == 302 else "1 August, 2027"
+
+    monkeypatch.setattr(http.limiter, "acquire_booking", reserve)
+    monkeypatch.setattr(http.Session, "post", post)
+    monkeypatch.setattr(c, "current_appointment", current_appointment)
+    slot = Slot("111", 94, date(2027, 7, 29))
+
+    with http.urgent():
+        assert c.book_prewarmed(slot, warmed, aggressive=True, dry_run=False) is (status == 302)
+    assert 1 <= len(reservations) <= 2
+    assert posts == ["07:30"]
+    assert readbacks == ["111"]
+
+
+def test_aggressive_booking_dry_run_sends_no_requests(monkeypatch):
+    c = client()
+    warmed = _warm()
+    warmed.source_proxy = ""
+    warmed.source_user_agent = c.session.headers["User-Agent"]
+    warmed.source_cookies = frozenset()
+    monkeypatch.setattr(c, "_route_session", lambda *a: pytest.fail("unexpected route request"))
+    monkeypatch.setattr(c, "get_available_times", lambda *a: pytest.fail("unexpected times.json"))
+    slot = Slot("111", 94, date(2027, 7, 29))
+
+    assert not c.book_prewarmed(slot, warmed, aggressive=True, dry_run=True)
+    assert not slot.post_attempted
+
+
+def test_aggressive_booking_falls_back_when_prewarm_route_is_unknown(monkeypatch):
+    c = client()
+    slot = Slot("111", 94, date(2027, 7, 29))
+    monkeypatch.setattr(c, "get_available_times", lambda *a: ["08:00"])
+
+    assert not c.book_prewarmed(slot, _warm(), aggressive=True, dry_run=True)
+    assert slot.time == "08:00"
+    assert not slot.post_attempted
+
+
 def test_remember_times_records_the_roster_for_later():
     c = client()
     c._prewarmed["111"] = _warm()

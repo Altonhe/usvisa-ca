@@ -379,6 +379,9 @@ class Config:
     # saving one round trip on a match. Off by default: a wrong-time POST is
     # an unvalidated interaction with a live booking system.
     speculative_booking: bool = False
+    # Submit the configured NIV time roster concurrently using a fresh booking form.
+    aggressive_booking: bool = False
+    booking_tps: float = 1.0
     # Poll faster during the hours slots are actually released. Empty disables
     # it and poll_interval applies around the clock. Same hourly request
     # budget, spent where it can actually win something.
@@ -398,7 +401,8 @@ class Config:
     booking_retry_delay: float = 2.0
     # Global cap on AIS requests per second across every account (they share
     # one egress). Retries count against it, so they are spaced out too. The
-    # confirm / times.json / booking requests after a hit are exempt. 0 = off.
+    # Normal confirmation and booking are exempt. Aggressive POSTs share the
+    # cap with polling. 0 = off.
     max_requests_per_second: float = 1.0
     data_dir: Path = Path("data")
     locale: str = "en-ca"
@@ -838,6 +842,9 @@ def load_config(path: Optional[Path] = None) -> Config:
         vault.require(CAPSOLVER_SECRET, "capsolver.enabled")
         if _as_bool(cap_raw.get("enabled"), False) else ""
     )
+    booking_tps = _as_rate(raw.get("booking_tps"), 1.0, "booking_tps")
+    if not 0 < booking_tps < float("inf"):
+        raise ConfigError("booking_tps must be a finite number greater than 0")
 
     return Config(
         accounts=accounts,
@@ -874,6 +881,8 @@ def load_config(path: Optional[Path] = None) -> Config:
             raw.get("calendar_reverify_sweeps"), 10, "calendar_reverify_sweeps"
         )),
         speculative_booking=_as_bool(raw.get("speculative_booking"), False),
+        aggressive_booking=_as_bool(raw.get("aggressive_booking"), False),
+        booking_tps=booking_tps,
         fast_poll_interval=_as_int(
             raw.get("fast_poll_interval"), 0, "fast_poll_interval"
         ),

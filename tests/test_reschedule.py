@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from app import httpclient as http
 from app.ais_client import AisClient, CalendarDays, Schedule, Slot
 from app.config import (Account, Application, Config, DashboardConfig, Group,
                         Target, TelegramConfig)
@@ -116,6 +117,45 @@ def test_earlier_slot_is_booked(tmp_path):
     sweep(worker, account, client, reschedule(),
           [date(2027, 1, 15), date(2027, 6, 1)])
     assert [s.day for s in client.booked] == [date(2027, 1, 15)]
+
+
+def test_aggressive_mode_records_confirmed_date_and_stops_after_one_batch(tmp_path, monkeypatch):
+    worker, account = build(tmp_path)
+    worker.config.test_mode = False
+    worker.config.aggressive_booking = True
+    worker.config.booking_tps = 2.5
+    client = AisClient("a@example.com", "p", logger=lambda message: None)
+    schedule = reschedule()
+    posts, readbacks, booking_rates = [], [], []
+
+    def post(session, url, *, data, **kwargs):
+        posts.append(data["appointments[consulate_appointment][date]"])
+        return SimpleNamespace(text="", url=url, status_code=422)
+
+    def current_appointment(schedule_id):
+        readbacks.append(schedule_id)
+        return "15 January, 2027"
+
+    monkeypatch.setattr(client, "open_appointment_page", lambda schedule_id: Page(
+        '<form id="appointment-form" action="/submit"></form>', used_proxy=False,
+    ))
+    assert client.prewarm_booking(schedule.id) is not None
+    monkeypatch.setattr(client, "get_available_times", lambda *a: pytest.fail("unexpected times.json"))
+    monkeypatch.setattr(client, "current_appointment", current_appointment)
+    monkeypatch.setattr(http.Session, "post", post)
+    monkeypatch.setattr(http.limiter, "acquire_booking", lambda tps, stop: booking_rates.append(tps) or True)
+
+    days = [date(2026, 8, 31), date(2027, 1, 15), date(2027, 2, 1), date(2027, 6, 1)]
+    sweep(worker, account, client, schedule, days)
+    sweep(worker, account, client, schedule, days)
+
+    assert posts == ["2027-01-15"] * 17
+    assert booking_rates == [2.5] * 17
+    assert readbacks == [schedule.id]
+    assert worker.store.booked_schedule_ids() == [schedule.id]
+    status = worker.store.snapshot()["accounts"][0]["applications"][0]
+    assert status["booked_for"] == "2027-01-15"
+    assert status["booked_time"] == ""
 
 
 @pytest.mark.parametrize("next_times", [[], ["09:15"]])

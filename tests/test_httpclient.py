@@ -264,6 +264,43 @@ def test_urgent_requests_skip_the_rate_limit():
     assert getattr(http._urgent, "depth", 0) == 0
 
 
+@pytest.mark.parametrize("global_rate,booking_tps,interval", [(5, 1, 1.0), (1, 5, 1.0), (0, 2.5, 0.4)])
+def test_booking_respects_both_rate_limits_even_in_urgent_context(monkeypatch, global_rate, booking_tps, interval):
+    limiter = http.RateLimiter(rate=global_rate)
+    now = 10.0
+
+    class StopEvent(threading.Event):
+        def wait(self, timeout=None):
+            nonlocal now
+            now += timeout
+            return False
+
+    monkeypatch.setattr(http.time, "monotonic", lambda: now)
+    stop = StopEvent()
+    with http.urgent():
+        assert limiter.acquire_booking(booking_tps, stop)
+        assert limiter.acquire_booking(booking_tps, stop)
+    assert now == pytest.approx(10.0 + interval)
+
+
+def test_waiting_for_booking_tps_does_not_hold_up_polling(monkeypatch):
+    limiter = http.RateLimiter(rate=4)
+    now = 10.0
+
+    class StopEvent(threading.Event):
+        def wait(self, timeout=None):
+            assert timeout == 0.5
+            assert limiter.acquire() == 0.0
+            self.set()
+            return True
+
+    monkeypatch.setattr(http.time, "monotonic", lambda: now)
+    stop = StopEvent()
+    assert limiter.acquire_booking(1.0, stop)
+    now += 0.5
+    assert not limiter.acquire_booking(1.0, stop)
+
+
 def test_rate_limit_zero_is_off():
     limiter = http.RateLimiter(rate=0)
     assert all(limiter.acquire() == 0.0 for _ in range(50))

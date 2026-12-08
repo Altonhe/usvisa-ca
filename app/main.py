@@ -234,7 +234,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if config.max_requests_per_second > 0:
         _print(
             f"rate limit: at most {config.max_requests_per_second:g} AIS "
-            "request(s)/s while polling; booking after a hit is exempt"
+            "request(s)/s while polling and during aggressive booking"
         )
 
     if args.once:

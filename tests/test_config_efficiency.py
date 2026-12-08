@@ -39,6 +39,8 @@ def test_every_documented_efficiency_option_is_actually_read(example):
     assert config.calendar_reverify_sweeps == 10
     assert config.booking_prewarm_ttl == 120
     assert config.speculative_booking is False
+    assert config.aggressive_booking is False
+    assert config.booking_tps == 1.0
     assert config.fast_poll_interval == 0
     assert config.active_hours == []
     assert config.done_confirmations == 5
@@ -53,8 +55,29 @@ def test_defaults_match_the_example_so_the_docs_do_not_drift():
     assert bare.calendar_reverify_sweeps == 10
     assert bare.booking_prewarm_ttl == 120
     assert bare.speculative_booking is False
+    assert bare.aggressive_booking is False
+    assert bare.booking_tps == 1.0
     assert bare.fast_poll_interval == 0
     assert bare.active_hours == []
+
+
+def test_aggressive_booking_requires_an_explicit_opt_in(example):
+    text = example.read_text(encoding="utf-8").replace("aggressive_booking: false", "aggressive_booking: true")
+    example.write_text(text, encoding="utf-8")
+    assert load_config(example).aggressive_booking is True
+
+
+def test_booking_tps_defaults_to_one_and_accepts_fractions(example):
+    text = example.read_text(encoding="utf-8").replace("booking_tps: 1\n", "")
+    example.write_text(text, encoding="utf-8")
+    assert load_config(example).booking_tps == 1.0
+
+    example.write_text("booking_tps: 2.5\n" + text, encoding="utf-8")
+    assert load_config(example).booking_tps == 2.5
+
+    example.write_text("booking_tps: 0\n" + text, encoding="utf-8")
+    with pytest.raises(ConfigError, match="booking_tps"):
+        load_config(example)
 
 
 def test_concurrency_is_never_below_one(tmp_path):
