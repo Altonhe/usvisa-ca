@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 import sys
 from pathlib import Path
@@ -18,6 +19,7 @@ import uvicorn
 from . import httpclient as http
 from .config import Config, ConfigError, load_config
 from .dashboard import create_app
+from .log_archive import archive_console
 from .metrics import collect
 from .network import NetworkGuard
 from .newrelic import NewRelicClient
@@ -109,6 +111,21 @@ def build_newrelic(config: Config) -> Optional[NewRelicClient]:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    directory = os.environ.get("USVISA_LOG_DIR")
+    if not directory:
+        return _run(argv)
+    try:
+        retention_days = int(os.environ.get("USVISA_LOG_RETENTION_DAYS") or "3")
+        if retention_days < 1:
+            raise ValueError
+    except ValueError:
+        print("USVISA_LOG_RETENTION_DAYS must be a positive integer", file=sys.stderr, flush=True)
+        return 2
+    with archive_console(Path(directory), retention_days):
+        return _run(argv)
+
+
+def _run(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="usvisa", description=__doc__)
     parser.add_argument(
         "-c", "--config", type=Path, default=None,

@@ -50,17 +50,29 @@ Dashboard: <http://127.0.0.1:8000>
 notifications, but never submits a booking. Watch a few sweeps, confirm the
 output looks right, then set `test_mode: false`.
 
+### Persistent logs
+
+The watcher writes console output to `/app/data/logs/watcher-YYYY-MM-DD.log`
+in the `watcher-data` volume. `docker compose logs -f watcher` still streams
+the running container's output. The files survive container replacement and
+keep the current day and the two preceding days in the configured `TZ` by
+default. Set `LOG_RETENTION_DAYS` in `.env` to change the number of days.
+
+```sh
+docker compose exec watcher ls -lh /app/data/logs
+docker compose cp watcher:/app/data/logs ./watcher-logs
+```
+
 ## Where things live
 
 | Path | Purpose | Committed? |
 |---|---|---|
 | `config.yaml` | **all** application config — accounts, credentials, targets, Telegram token, dashboard auth | no, gitignored |
-| `.env` | Docker knobs only — published address/port and `TZ`, substituted into `docker-compose.yml` by Compose | no, gitignored |
+| `.env` | Docker settings such as published address/port, `TZ` and `LOG_RETENTION_DAYS` | no, gitignored |
 | `data/store.json` | the JSON store the app writes: discovered applications, last availability per consulate, bookings, activity log | no, gitignored |
 
 Only `config.yaml` needs editing to run. `.env` is optional; without it Compose
-falls back to `127.0.0.1:8000` and `TZ=UTC`. Nothing in `.env` affects
-application behaviour.
+falls back to `127.0.0.1:8000`, `TZ=UTC` and three days of log files.
 
 `uv run usvisa --check` validates `config.yaml` and tells you which values are
 still shipped placeholders.

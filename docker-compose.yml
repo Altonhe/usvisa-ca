@@ -11,6 +11,8 @@ services:
     # .env only supplies the Docker knobs substituted below.
     environment:
       TZ: ${TZ:-UTC}
+      USVISA_LOG_DIR: /app/data/logs
+      USVISA_LOG_RETENTION_DAYS: ${LOG_RETENTION_DAYS:-3}
       # Used by config.yaml's `network:` when its values are left empty. Both
       # default to empty (talk to the site directly / via network.proxy). To
       # use the bundled OpenVPN provider, start it with `--profile vpn` and set
@@ -43,7 +45,7 @@ services:
     volumes:
       # The single config file, read-only inside the container.
       - ./config.yaml:/app/config.yaml:ro
-      # The JSON store, so restarts keep availability history and bookings.
+      # The JSON store, sessions and dated log files survive container replacement.
       - watcher-data:/app/data
 
     # Only when the `vpn` profile is enabled does the watcher wait for the

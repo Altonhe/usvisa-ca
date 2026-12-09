@@ -1,9 +1,12 @@
 """Entry-point behaviour: config layering, placeholder detection, --check."""
 
+import sys
+from datetime import date
 from pathlib import Path
 
 import pytest
 
+from app import log_archive
 from app.config import load_config
 from app.main import main, warn_about_placeholders
 
@@ -89,6 +92,57 @@ def test_check_rejects_a_broken_config(tmp_path, capsys):
 def test_check_reports_a_missing_file(tmp_path, capsys):
     assert main(["--config", str(tmp_path / "nope.yaml"), "--check"]) == 2
     assert "config.example.yaml" in capsys.readouterr().out
+
+
+def test_main_archives_console_with_default_three_day_retention(tmp_path, monkeypatch, capsys):
+    directory = tmp_path / "logs"
+    directory.mkdir()
+    for day in ("2026-12-05", "2026-12-06", "2026-12-07"):
+        (directory / f"watcher-{day}.log").write_text("old output\n", encoding="utf-8")
+    monkeypatch.setenv("USVISA_LOG_DIR", str(directory))
+    monkeypatch.delenv("USVISA_LOG_RETENTION_DAYS", raising=False)
+
+    class LogDate(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 12, 8)
+
+    monkeypatch.setattr(log_archive, "date", LogDate)
+    path = write(tmp_path, REAL)
+    assert main(["--config", str(path), "--check"]) == 0
+    output = capsys.readouterr().out
+    assert "configuration is valid" in output
+    assert (directory / "watcher-2026-12-08.log").read_text(encoding="utf-8") == output
+    assert sorted(p.name for p in directory.iterdir()) == [
+        "watcher-2026-12-06.log", "watcher-2026-12-07.log", "watcher-2026-12-08.log",
+    ]
+
+
+def test_archive_rotates_across_midnight_and_appends_after_restart(tmp_path, monkeypatch, capsys):
+    today = date(2026, 12, 8)
+
+    class LogDate(date):
+        @classmethod
+        def today(cls):
+            return today
+
+    monkeypatch.setattr(log_archive, "date", LogDate)
+    (tmp_path / "unrelated.log").touch()
+    (tmp_path / "watcher-2026-12-07.log").touch()
+    with log_archive.archive_console(tmp_path, retention_days=2):
+        print("before midnight", flush=True)
+        today = date(2026, 12, 9)
+        print("after midnight", file=sys.stderr, flush=True)
+    with log_archive.archive_console(tmp_path, retention_days=2):
+        print("after restart", flush=True)
+
+    assert not (tmp_path / "watcher-2026-12-07.log").exists()
+    assert (tmp_path / "unrelated.log").exists()
+    assert (tmp_path / "watcher-2026-12-08.log").read_text(encoding="utf-8") == "before midnight\n"
+    assert (tmp_path / "watcher-2026-12-09.log").read_text(encoding="utf-8") == "after midnight\nafter restart\n"
+    console = capsys.readouterr()
+    assert console.out == "before midnight\nafter restart\n"
+    assert console.err == "after midnight\n"
 
 
 def test_store_path_derives_from_data_dir(tmp_path):
