@@ -387,6 +387,9 @@ class Config:
     # budget, spent where it can actually win something.
     fast_poll_interval: int = 0
     active_hours: List[Tuple[int, int]] = field(default_factory=list)
+    # Plug in learned consulate-specific polling strategies (e.g. Vancouver's
+    # 5-minute clock-aligned sniper) whenever a matching consulate is watched.
+    consulate_strategies: bool = True
     # The site sometimes reports a schedule as completed/locked (or an account
     # as holding no actionable applications) when the response is really just
     # transiently bad. Require "nothing actionable" to hold for this many
@@ -887,6 +890,7 @@ def load_config(path: Optional[Path] = None) -> Config:
         active_hours=_as_hour_windows(
             raw.get("active_hours"), "active_hours"
         ),
+        consulate_strategies=_as_bool(raw.get("consulate_strategies"), True),
         booking_retry_attempts=_as_int(
             raw.get("booking_retry_attempts"), 3, "booking_retry_attempts"
         ),

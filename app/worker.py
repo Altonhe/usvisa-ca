@@ -31,7 +31,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from . import httpclient as http
 from .ais_client import (AisClient, AisError, CalendarDays, LoginFailed, Schedule,
                          SessionExpired, Slot, TransientNetworkError,
-                         parse_site_date)
+                         days_hedge_delay, parse_site_date)
 from .capsolver import CapSolver, CapSolverError
 from .config import Account, Application, Config, Group, Target
 from .consulates import consulate_local_hour, consulate_name
@@ -41,6 +41,8 @@ from .network import NetworkGuard
 from .notifier import TelegramNotifier
 from .planner import CalendarPlanner, Poll, Poller, PollResult, Subscription
 from .store import ConsulateStatus, Store
+from .strategies import (ConsulateStrategy, SweepPlan, describe_strategies,
+                         plan_next_sweep, resolve_strategies)
 
 # (account, client, actionable (Application, Schedule) pairs) for one sweep.
 Prepared = Tuple[Account, AisClient, List[Tuple[Application, Schedule]]]
@@ -123,6 +125,8 @@ class Worker:
         # sweeps in a row before stopping -- a single glitch must not end
         # polling for good.
         self._done_streak: int = 0
+        # Execution hints from the plugged-in consulate strategy for the current sweep.
+        self._active_sweep_plan: Optional[SweepPlan] = None
 
     # -- logging ---------------------------------------------------------
 
@@ -253,6 +257,7 @@ class Worker:
             "pool": pool,
             "matching": list(self._last_matching),
             "network": self.network.status() if self.network else {"enabled": False},
+            "strategies": [s.name for s in self._active_strategies()],
         }
 
     # -- main loop -------------------------------------------------------
@@ -267,6 +272,9 @@ class Worker:
             sum(1 for a in self.config.accounts if not a.canary),
             total_apps, self.config.test_mode,
         )
+        strategies = self._active_strategies()
+        if strategies:
+            self.log(f"consulate strategies active: {describe_strategies(strategies)}")
 
         while not self._stop.is_set():
             self.store.sweep_count += 1
@@ -281,9 +289,11 @@ class Worker:
                 traceback.print_exc()
 
             self.store.last_sweep_finished = datetime.now(timezone.utc)
-            interval = self._current_interval()
-            self.store.next_sweep_at = self.store.last_sweep_finished + timedelta(
-                seconds=interval
+            plan = self._next_sweep_plan(self.store.last_sweep_finished)
+            self.store.next_sweep_at = (
+                plan.target_utc
+                if plan.target_utc is not None
+                else self.store.last_sweep_finished + timedelta(seconds=plan.sleep_seconds)
             )
             self.store.save()
             self._emit_metrics()
@@ -327,8 +337,20 @@ class Worker:
                 # real, so forget the streak.
                 self._done_streak = 0
 
-            self.log(f"sleeping {interval}s")
-            if self._stop.wait(interval):
+            if plan.force_prewarm:
+                self._prewarm_all_accounts(max_age=min(60.0, self._prewarm_refresh_ttl()))
+            sleep_seconds = (
+                max(0.0, (plan.target_utc - datetime.now(timezone.utc)).total_seconds())
+                if plan.target_utc is not None
+                else plan.sleep_seconds
+            )
+            self._active_sweep_plan = plan
+            if plan.strategy:
+                self.log(f"sleeping {sleep_seconds:.1f}s ({plan.strategy}: {plan.phase})")
+            else:
+                label = int(sleep_seconds) if sleep_seconds == int(sleep_seconds) else f"{sleep_seconds:.1f}"
+                self.log(f"sleeping {label}s")
+            if self._stop.wait(sleep_seconds):
                 break
 
         self.store.worker_status = "stopped"
@@ -386,6 +408,26 @@ class Worker:
                     return fast
         return self.config.poll_interval
 
+    def _active_strategies(self) -> List[ConsulateStrategy]:
+        """Plugged-in consulate strategies matching the configured posts."""
+        return resolve_strategies(
+            self._watched_consulates(),
+            enabled=self.config.consulate_strategies,
+        )
+
+    def _next_sweep_plan(self, now: Optional[datetime] = None) -> SweepPlan:
+        """Ask active consulate strategies when and how to run the next sweep."""
+        watched = self._watched_consulates()
+        strategies = resolve_strategies(
+            watched, enabled=self.config.consulate_strategies,
+        )
+        return plan_next_sweep(
+            strategies,
+            watched,
+            now or datetime.now(timezone.utc),
+            self._current_interval(),
+        )
+
     def _prewarm_refresh_ttl(self) -> float:
         """Age at which a pre-warmed form is refreshed between sweeps.
 
@@ -400,7 +442,19 @@ class Worker:
         margin = self._current_interval() + self.config.http_timeout + 15
         return max(0.0, min(ttl * 0.5, ttl - margin))
 
-    def _prewarm_bookings(self, client: AisClient, account: Account) -> None:
+    def _prewarm_all_accounts(self, max_age: float) -> None:
+        """Ensure every active non-canary account has a freshly prewarmed form."""
+        for account in self.config.accounts:
+            if self._stop.is_set() or account.canary:
+                continue
+            client = self._clients.get(account.name)
+            if client is not None:
+                self._prewarm_bookings(client, account, ttl_override=max_age)
+
+    def _prewarm_bookings(
+        self, client: AisClient, account: Account,
+        *, ttl_override: Optional[float] = None,
+    ) -> None:
         """Keep a parsed booking form on hand for every actionable application.
 
         Runs between sweeps, never on the hot path. Failures are swallowed
@@ -412,7 +466,7 @@ class Worker:
         cached = self._discovery_cache.get(account.name)
         if cached is None:
             return
-        refresh_ttl = self._prewarm_refresh_ttl()
+        refresh_ttl = self._prewarm_refresh_ttl() if ttl_override is None else ttl_override
         for app, schedule in cached[1]:
             if self._stop.is_set():
                 return
@@ -719,8 +773,11 @@ class Worker:
         if not polls:
             return [], {}, {}
 
+        plan = self._active_sweep_plan
+        hedge = plan.days_hedge_delay if plan is not None else None
+        urgent_poll = bool(plan and plan.urgent_poll)
         limit = max(1, self.config.max_concurrent_requests)
-        delay = self.config.consulate_poll_delay if limit == 1 else 0
+        delay = 0 if urgent_poll else (self.config.consulate_poll_delay if limit == 1 else 0)
         gates = {name: threading.BoundedSemaphore(limit) for name in clients}
         lock = threading.Lock()
         started: Set[str] = set()
@@ -742,9 +799,16 @@ class Worker:
                     if not first and self._stop.wait(delay):
                         return None, None
                 try:
-                    days, etag = client.get_available_days_meta(
-                        poller.schedule_id, facility_id
-                    )
+                    with days_hedge_delay(hedge):
+                        if urgent_poll:
+                            with http.urgent():
+                                days, etag = client.get_available_days_meta(
+                                    poller.schedule_id, facility_id
+                                )
+                        else:
+                            days, etag = client.get_available_days_meta(
+                                poller.schedule_id, facility_id
+                            )
                 except Exception as exc:  # noqa: BLE001 - reported per account
                     with lock:
                         errors.setdefault(poller.account, exc)

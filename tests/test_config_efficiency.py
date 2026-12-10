@@ -43,6 +43,7 @@ def test_every_documented_efficiency_option_is_actually_read(example):
     assert config.booking_tps == 1.0
     assert config.fast_poll_interval == 0
     assert config.active_hours == []
+    assert config.consulate_strategies is True
     assert config.done_confirmations == 5
 
 
@@ -59,6 +60,7 @@ def test_defaults_match_the_example_so_the_docs_do_not_drift():
     assert bare.booking_tps == 1.0
     assert bare.fast_poll_interval == 0
     assert bare.active_hours == []
+    assert bare.consulate_strategies is True
 
 
 def test_aggressive_booking_requires_an_explicit_opt_in(example):

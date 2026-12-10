@@ -66,6 +66,22 @@ AGGRESSIVE_BOOKING_TIMES = tuple(
 AGGRESSIVE_MAX_IN_FLIGHT_PER_ROUTE = 4
 RETRYABLE_BOOKING_STATUSES = frozenset({502, 503, 504})
 DAYS_GATEWAY_HEDGE_DELAY = 3.0
+_days_hedge_override: ContextVar[Optional[float]] = ContextVar(
+    "days_hedge_override", default=None,
+)
+
+
+@contextmanager
+def days_hedge_delay(seconds: Optional[float]) -> Iterator[None]:
+    """Temporarily override the days.json direct->gateway hedge delay."""
+    if seconds is None:
+        yield
+        return
+    token = _days_hedge_override.set(max(0.0, float(seconds)))
+    try:
+        yield
+    finally:
+        _days_hedge_override.reset(token)
 SITE_TIME_RE = re.compile(r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?", re.ASCII)
 BOOKING_HINT_RE = re.compile(
     r"\b(?:no longer available|not available|already taken|no (?:available )?time slots|"
@@ -297,6 +313,7 @@ class AisClient:
         self._prewarm_lock = threading.Lock()
         self._session_generation = 0
         self._days_direct_lock = threading.Lock()
+        self._days_gateway_lock = threading.Lock()
         self._days_hedge_delay = DAYS_GATEWAY_HEDGE_DELAY
         proxy_scheme, separator, _ = times_socks_proxy.partition("://")
         self._times_socks_proxy = (
@@ -835,6 +852,9 @@ class AisClient:
                 self.invalidate_prewarm()
                 raise
 
+        override = _days_hedge_override.get()
+        hedge_delay = self._days_hedge_delay if override is None else max(0.0, float(override))
+        is_urgent = getattr(http._urgent, "depth", 0) > 0
         results: Queue[Tuple[str, Optional[List[date]], Optional[str], Optional[Exception]]] = Queue()
 
         def query(
@@ -846,7 +866,15 @@ class AisClient:
             etag: Optional[str] = None
             error: Optional[Exception] = None
             try:
-                days, etag = self._read_calendar(schedule_id, facility_id, gateway=route_gateway)
+                if is_urgent:
+                    with http.urgent():
+                        days, etag = self._read_calendar(
+                            schedule_id, facility_id, gateway=route_gateway,
+                        )
+                else:
+                    days, etag = self._read_calendar(
+                        schedule_id, facility_id, gateway=route_gateway,
+                    )
             except Exception as exc:
                 error = exc
             finally:
@@ -854,52 +882,72 @@ class AisClient:
                     release()
                 results.put((name, days, etag, error))
 
-        if not self._days_direct_lock.acquire(blocking=False):
-            self._log(
-                f"days.json for schedule {schedule_id}, {consulate_name(facility_id)} "
-                "route=direct: skipped, previous query still in flight; using gateway"
-            )
+        def start_route(
+            route_gateway: Optional[http.Gateway], lock: threading.Lock,
+        ) -> bool:
+            if not lock.acquire(blocking=False):
+                return False
             try:
-                return self._read_calendar(schedule_id, facility_id, gateway=gateway)
-            except SessionExpired:
-                self.invalidate_prewarm()
-                raise
+                threading.Thread(
+                    target=query, args=(route_gateway, lock.release), daemon=True,
+                ).start()
+                return True
+            except RuntimeError:
+                lock.release()
+                return False
 
-        try:
-            threading.Thread(
-                target=query, args=(None, self._days_direct_lock.release), daemon=True,
-            ).start()
-        except RuntimeError:
-            self._days_direct_lock.release()
-            try:
-                return self._read_calendar(schedule_id, facility_id, gateway=gateway)
-            except SessionExpired:
-                self.invalidate_prewarm()
-                raise
-
-        in_flight = 1
+        in_flight = 0
         session_error: Optional[SessionExpired] = None
 
-        try:
-            _route, days, etag, error = results.get(timeout=self._days_hedge_delay)
-            in_flight -= 1
-            if days is not None:
-                return days, etag
-            if isinstance(error, SessionExpired):
-                session_error = error
-            elif error is not None:
-                raise error
-        except Empty:
-            self._log(
-                f"days.json for schedule {schedule_id}, {consulate_name(facility_id)} "
-                f"route=direct still waiting after {self._days_hedge_delay:g}s; hedging via gateway"
-            )
-
-        try:
-            threading.Thread(target=query, args=(gateway,), daemon=True).start()
-            in_flight += 1
-        except RuntimeError:
-            pass
+        if hedge_delay <= 0.0:
+            # Immediate dual-route race (e.g. sniper burst on a release boundary).
+            direct_ok = start_route(None, self._days_direct_lock)
+            gateway_ok = start_route(gateway, self._days_gateway_lock)
+            in_flight = int(direct_ok) + int(gateway_ok)
+            if in_flight == 2:
+                self._log(
+                    f"days.json for schedule {schedule_id}, {consulate_name(facility_id)}: "
+                    "racing direct+gateway"
+                )
+            elif not direct_ok and gateway_ok:
+                self._log(
+                    f"days.json for schedule {schedule_id}, {consulate_name(facility_id)} "
+                    "route=direct: skipped, previous query still in flight; using gateway"
+                )
+            elif in_flight == 0:
+                try:
+                    return self._read_calendar(schedule_id, facility_id, gateway=gateway)
+                except SessionExpired:
+                    self.invalidate_prewarm()
+                    raise
+        else:
+            if not start_route(None, self._days_direct_lock):
+                self._log(
+                    f"days.json for schedule {schedule_id}, {consulate_name(facility_id)} "
+                    "route=direct: skipped, previous query still in flight; using gateway"
+                )
+                try:
+                    return self._read_calendar(schedule_id, facility_id, gateway=gateway)
+                except SessionExpired:
+                    self.invalidate_prewarm()
+                    raise
+            in_flight = 1
+            try:
+                _route, days, etag, error = results.get(timeout=hedge_delay)
+                in_flight -= 1
+                if days is not None:
+                    return days, etag
+                if isinstance(error, SessionExpired):
+                    session_error = error
+                elif error is not None:
+                    raise error
+            except Empty:
+                self._log(
+                    f"days.json for schedule {schedule_id}, {consulate_name(facility_id)} "
+                    f"route=direct still waiting after {hedge_delay:g}s; hedging via gateway"
+                )
+            if start_route(gateway, self._days_gateway_lock):
+                in_flight += 1
 
         while in_flight > 0:
             _route, days, etag, error = results.get()

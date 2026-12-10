@@ -136,6 +136,11 @@ booking_tps: 1
 fast_poll_interval: 0
 active_hours: []
 
+# Plug in learned consulate-specific polling strategies (e.g. Vancouver's
+# 5-minute clock-aligned sniper during 17:00..02:00 local) whenever a matching
+# consulate is watched. Set false to force plain poll_interval everywhere.
+consulate_strategies: true
+
 # A day listed in /days.json can have no bookable times in /times.json.
 # Check /times.json up to this many times per candidate, including when a
 # form is prewarmed. Wait booking_retry_delay seconds between checks.
