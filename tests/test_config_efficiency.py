@@ -37,7 +37,7 @@ def test_every_documented_efficiency_option_is_actually_read(example):
     assert config.max_concurrent_requests == 3
     assert config.calendar_sharing is True
     assert config.calendar_reverify_sweeps == 10
-    assert config.booking_prewarm_ttl == 120
+    assert config.booking_prewarm_ttl == 300
     assert config.speculative_booking is False
     assert config.aggressive_booking is False
     assert config.booking_tps == 1.0
@@ -53,7 +53,7 @@ def test_defaults_match_the_example_so_the_docs_do_not_drift():
     assert bare.max_concurrent_requests == 3
     assert bare.calendar_sharing is True
     assert bare.calendar_reverify_sweeps == 10
-    assert bare.booking_prewarm_ttl == 120
+    assert bare.booking_prewarm_ttl == 300
     assert bare.speculative_booking is False
     assert bare.aggressive_booking is False
     assert bare.booking_tps == 1.0

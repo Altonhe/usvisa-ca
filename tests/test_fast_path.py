@@ -384,13 +384,159 @@ def test_both_routes_submit_the_first_valid_time_while_other_lookup_runs(monkeyp
         release_loser.set()
         assert loser_logged.wait(timeout=3)
 
-    assert forms == ["direct", "socks5h"], "reuse the direct prewarm and fetch a form on SOCKS5"
+    assert forms == ["direct"], "both routes must reuse the prewarmed form without re-fetching"
     assert c.session.cookies.get("_yatri_session") == "signed-in"
     assert sorted(posts) == [("direct", "direct-token", winning_time),
-                             ("socks5h", "socks5h-token", winning_time)]
-    misses = [line for line in logs if "booking prewarm miss" in line]
-    assert misses == ["booking prewarm miss for schedule 111 route=socks5h: "
-                      "form was fetched on a different route"]
+                             ("socks5h", "direct-token", winning_time)]
+    assert [line for line in logs if "booking prewarm miss" in line] == []
+
+
+def test_dual_booking_does_not_share_a_single_use_captcha_form_across_routes(monkeypatch):
+    logs, forms, posts = [], [], []
+    proxy_url = "socks5h://proxy.invalid:1080"
+    c = AisClient("a@example.com", "p", logger=logs.append, times_socks_proxy=proxy_url)
+
+    def route_of(session):
+        return "socks5h" if session.proxies else "direct"
+
+    def open_form(schedule_id):
+        route = route_of(c._page_session)
+        forms.append(route)
+        return Page(
+            f'<form id="appointment-form" action="/submit">'
+            f'<input type="hidden" name="authenticity_token" value="{route}-token"></form>',
+            base_url="https://ais.usvisa-info.com/appointment", used_proxy=(route != "direct"),
+        )
+
+    def post(session, url, data, **kwargs):
+        route = route_of(session)
+        posts.append((route, data["authenticity_token"]))
+        return Resp(200, text="successfully scheduled")
+
+    monkeypatch.setattr(c, "open_appointment_page", open_form)
+    monkeypatch.setattr(http.Session, "post", post)
+    warmed = c.prewarm_booking("111")
+    warmed.payload["g-recaptcha-response"] = "one-time-captcha"
+
+    assert c.book_prewarmed(Slot("111", 94, date(2027, 7, 29), "08:00"), warmed, dry_run=False)
+    assert forms == ["direct", "socks5h"]
+    assert sorted(posts) == [("direct", "direct-token"), ("socks5h", "socks5h-token")]
+    assert any(
+        "booking prewarm miss for schedule 111 route=socks5h: form was fetched on a different route" in line
+        for line in logs
+    )
+
+
+def test_cookie_rotation_does_not_invalidate_prewarmed_aggressive_or_dual_booking(monkeypatch):
+    logs, posted_cookies = [], []
+    c = AisClient("a@example.com", "p", logger=logs.append,
+                  times_socks_proxy="socks5h://proxy.invalid:1080")
+    c.session.cookies.set("_yatri_session", "initial-cookie", domain="ais.usvisa-info.com")
+
+    monkeypatch.setattr(c, "open_appointment_page", lambda sid: Page(
+        '<form id="appointment-form" action="https://ais.usvisa-info.com/submit">'
+        '<input type="hidden" name="authenticity_token" value="warm-tok"></form>',
+        base_url="https://ais.usvisa-info.com/appointment", used_proxy=False,
+    ))
+    warmed = c.prewarm_booking("111")
+    assert warmed is not None
+
+    # Simulate AIS rotating _yatri_session and WAF setting a cookie during days.json.
+    c.session.cookies.set("_yatri_session", "rotated-cookie", domain="ais.usvisa-info.com")
+    c.session.cookies.set("__cf_bm", "cf-token", domain="ais.usvisa-info.com")
+
+    def fake_post(session, url, *, data, **kwargs):
+        posted_cookies.append((session.cookies.get("_yatri_session"), data["authenticity_token"]))
+        return Resp(302)
+
+    monkeypatch.setattr(c, "get_available_times", lambda *a: pytest.fail("unexpected times.json"))
+    monkeypatch.setattr(c, "current_appointment", lambda sid: "29 July, 2027")
+    monkeypatch.setattr(http.Session, "post", fake_post)
+    monkeypatch.setattr(http.limiter, "acquire_booking", lambda *a: True)
+
+    slot = Slot("111", 94, date(2027, 7, 29))
+    assert c.book_prewarmed(slot, warmed, dry_run=False, aggressive=True) is True
+    assert posted_cookies and all(entry == ("rotated-cookie", "warm-tok") for entry in posted_cookies)
+    assert not any("aggressive booking skipped" in line for line in logs)
+
+    # Dual-route non-aggressive booking also reuses the prewarmed form after cookie rotation.
+    posted_cookies.clear()
+    warmed2 = c.prewarm_booking("111", force=True)
+    c.session.cookies.set("_yatri_session", "rotated-cookie-2", domain="ais.usvisa-info.com")
+    assert c.book_prewarmed(
+        Slot("111", 94, date(2027, 7, 29), "10:00"), warmed2, dry_run=False, aggressive=False
+    ) is True
+    assert posted_cookies == [("rotated-cookie-2", "warm-tok"), ("rotated-cookie-2", "warm-tok")]
+    assert not any("booking prewarm miss" in line for line in logs)
+
+
+def test_aggressive_booking_follows_current_session_proxy_after_failover(monkeypatch):
+    used_proxies = []
+    c = client()
+    c.session.proxies.update({"http": "socks5h://vpn.invalid:1080", "https": "socks5h://vpn.invalid:1080"})
+    monkeypatch.setattr(c, "open_appointment_page", lambda sid: Page(
+        '<form id="appointment-form" action="https://ais.usvisa-info.com/submit">'
+        '<input type="hidden" name="authenticity_token" value="warm-tok"></form>',
+        base_url="https://ais.usvisa-info.com/appointment", used_proxy=True,
+    ))
+    warmed = c.prewarm_booking("111")
+    assert warmed.source_proxy == "socks5h://vpn.invalid:1080"
+
+    # Simulate NetworkGuard falling back to direct.
+    c.session.proxies.clear()
+
+    def fake_post(session, url, *, data, **kwargs):
+        used_proxies.append(dict(session.proxies))
+        return Resp(302)
+
+    monkeypatch.setattr(c, "current_appointment", lambda sid: "29 July, 2027")
+    monkeypatch.setattr(http.Session, "post", fake_post)
+    monkeypatch.setattr(http.limiter, "acquire_booking", lambda *a: True)
+
+    assert c.book_prewarmed(Slot("111", 94, date(2027, 7, 29)), warmed, dry_run=False, aggressive=True)
+    assert used_proxies and all(p == {} for p in used_proxies)
+
+
+def test_load_cookies_and_relogin_invalidate_previous_prewarmed_form(tmp_path, monkeypatch):
+    c = client()
+    warmed = _warm()
+    warmed.source_proxy = ""
+    warmed.source_user_agent = c.session.headers["User-Agent"]
+    c._prewarmed["111"] = warmed
+
+    session_file = tmp_path / "session.json"
+    c.session.cookies.set("_yatri_session", "v1", domain="ais.usvisa-info.com")
+    c.save_cookies(session_file)
+
+    assert c.load_cookies(session_file) is True
+    assert c.peek_prewarmed("111", 120) is None
+    assert c._prewarm_miss_reason(
+        Slot("111", 94, date(2027, 7, 29)), warmed, "", c.session
+    ) == "session changed"
+
+
+def test_worker_prewarm_refreshes_ahead_of_expiry_margin(tmp_path):
+    w = _worker(tmp_path, poll_interval=10, http_timeout=30, booking_prewarm_ttl=120)
+    # Margin = 10 + 30 + 15 = 55s -> min(60, 65) = 60s refresh threshold.
+    assert w._prewarm_refresh_ttl() == 60.0
+
+    w_long = _worker(tmp_path, poll_interval=10, http_timeout=30, booking_prewarm_ttl=300)
+    # Margin = 55s -> min(150, 245) = 150s refresh threshold.
+    assert w_long._prewarm_refresh_ttl() == 150.0
+
+    seen_ttls = []
+
+    class RecordingClient:
+        def prewarm_booking(self, schedule_id, force=False, ttl=120.0):
+            seen_ttls.append((schedule_id, ttl))
+
+    from app.ais_client import Schedule
+    from app.config import Application, Target
+    app = Application(schedule_id="111", label="x", target=Target(consulates=[TRT]))
+    sched = Schedule(id="111", action_label="Reschedule Appointment", continue_url="/x")
+    w_long._discovery_cache["A"] = (0.0, [(app, sched)])
+    w_long._prewarm_bookings(RecordingClient(), w_long.config.accounts[0])
+    assert seen_ttls == [("111", 150.0)]
 
 
 @pytest.mark.parametrize("stale_form", [False, True], ids=["cache-empty", "expired"])
@@ -582,7 +728,6 @@ def test_aggressive_booking_posts_each_candidate_in_parallel_then_reads_back(mon
     warmed = _warm()
     warmed.source_proxy = ""
     warmed.source_user_agent = c.session.headers["User-Agent"]
-    warmed.source_cookies = frozenset()
     c._prewarmed["111"] = warmed
     expected = [
         "07:30", "07:45", "08:00", "08:15", "08:30", "08:45", "09:00", "09:15", "09:30",
@@ -638,7 +783,6 @@ def test_aggressive_booking_uses_rate_limit_and_stops_pending_posts(monkeypatch,
     warmed = _warm()
     warmed.source_proxy = ""
     warmed.source_user_agent = c.session.headers["User-Agent"]
-    warmed.source_cookies = frozenset()
     posts, reservations, readbacks = [], [], []
 
     def reserve(booking_tps, stop):
@@ -674,7 +818,6 @@ def test_aggressive_booking_dry_run_sends_no_requests(monkeypatch):
     warmed = _warm()
     warmed.source_proxy = ""
     warmed.source_user_agent = c.session.headers["User-Agent"]
-    warmed.source_cookies = frozenset()
     monkeypatch.setattr(c, "_route_session", lambda *a: pytest.fail("unexpected route request"))
     monkeypatch.setattr(c, "get_available_times", lambda *a: pytest.fail("unexpected times.json"))
     slot = Slot("111", 94, date(2027, 7, 29))

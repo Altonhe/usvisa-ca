@@ -100,7 +100,7 @@ calendar_reverify_sweeps: 10
 # exactly the window in which somebody else takes the slot. Holding its
 # authenticity_token and hidden fields ready means a match only pays
 # times.json plus the POST. Refreshed between sweeps, never on the hot path.
-booking_prewarm_ttl: 120
+booking_prewarm_ttl: 300
 
 # Fire the POST with a remembered time in parallel with times.json, saving one
 # round trip on a match. Off by default, deliberately: what the site does with

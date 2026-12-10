@@ -386,6 +386,20 @@ class Worker:
                     return fast
         return self.config.poll_interval
 
+    def _prewarm_refresh_ttl(self) -> float:
+        """Age at which a pre-warmed form is refreshed between sweeps.
+
+        Refreshing well ahead of ``booking_prewarm_ttl`` leaves enough
+        remaining life to cover the upcoming sleep plus slow ``days.json`` /
+        ``times.json`` requests during a slot drop, so a cached form does not
+        expire mid-booking.
+        """
+        ttl = float(self.config.booking_prewarm_ttl)
+        if ttl <= 0:
+            return 0.0
+        margin = self._current_interval() + self.config.http_timeout + 15
+        return max(0.0, min(ttl * 0.5, ttl - margin))
+
     def _prewarm_bookings(self, client: AisClient, account: Account) -> None:
         """Keep a parsed booking form on hand for every actionable application.
 
@@ -393,11 +407,12 @@ class Worker:
         because this is purely an optimisation -- if the form is missing the
         booking path just fetches it inline, exactly as it used to.
         """
-        if not hasattr(client, "prewarm_booking"):
+        if not hasattr(client, "prewarm_booking") or self.config.booking_prewarm_ttl <= 0:
             return
         cached = self._discovery_cache.get(account.name)
         if cached is None:
             return
+        refresh_ttl = self._prewarm_refresh_ttl()
         for app, schedule in cached[1]:
             if self._stop.is_set():
                 return
@@ -405,7 +420,7 @@ class Worker:
                 continue
             try:
                 client.prewarm_booking(
-                    app.schedule_id, ttl=self.config.booking_prewarm_ttl
+                    app.schedule_id, ttl=refresh_ttl
                 )
             except Exception as exc:  # noqa: BLE001 - never critical
                 self.log(f"[{account.name}] prewarm skipped: {exc}")

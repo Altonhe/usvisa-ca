@@ -365,7 +365,7 @@ class Config:
     # authenticity_token and hidden fields ready means a match only has to pay
     # times.json plus the POST. Refreshed in the background well inside the
     # session's own lifetime.
-    booking_prewarm_ttl: int = 120
+    booking_prewarm_ttl: int = 300
     # Collapse availability requests that the server itself says are the same
     # resource. days.json for a given (visa class, facility) is byte-identical
     # across sibling schedule_ids -- confirmed by the server returning one
@@ -872,7 +872,7 @@ def load_config(path: Optional[Path] = None) -> Config:
             raw.get("max_concurrent_requests"), 3, "max_concurrent_requests"
         )),
         booking_prewarm_ttl=_as_int(
-            raw.get("booking_prewarm_ttl"), 120, "booking_prewarm_ttl"
+            raw.get("booking_prewarm_ttl"), 300, "booking_prewarm_ttl"
         ),
         calendar_sharing=_as_bool(raw.get("calendar_sharing"), True),
         calendar_reverify_sweeps=max(1, _as_int(

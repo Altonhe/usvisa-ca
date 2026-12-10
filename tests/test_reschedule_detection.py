@@ -184,6 +184,43 @@ def test_limit_warning_is_acknowledged_by_get_and_reaches_the_form(monkeypatch):
     assert seen[0].endswith(f"/schedule/{SID}/appointment"), "enter via /appointment"
     assert "confirmed_limit_message=1" in seen[1]
 
+    # Subsequent calls reuse the confirmed URL directly in a single GET.
+    seen.clear()
+    second_page = client.open_appointment_page(SID)
+    assert second_page.form_by_id("appointment-form") is not None
+    assert len(seen) == 1
+    assert "confirmed_limit_message=1" in seen[0]
+
+
+def test_remembered_limit_warning_url_falls_back_when_no_form_is_returned(monkeypatch):
+    client = AisClient("a@example.com", "p", logger=lambda m: None)
+    seen = []
+    reject_direct_confirmed = True
+
+    def fake_get(url, headers=None, timeout=None):
+        nonlocal reject_direct_confirmed
+        seen.append(url)
+        if "confirmed_limit_message=1" in url:
+            if reject_direct_confirmed:
+                reject_direct_confirmed = False
+                return Resp("<html><body>no form</body></html>", url)
+            return Resp(APPOINTMENT_FORM, url)
+        if url.endswith(f"/schedule/{SID}/appointment"):
+            return Resp(LIMIT_WARNING, url)
+        raise AssertionError(f"unexpected GET {url}")
+
+    client._confirmed_appointment_urls[SID] = (
+        f"https://ais.usvisa-info.com/en-ca/niv/schedule/{SID}/appointment?confirmed_limit_message=1"
+    )
+    monkeypatch.setattr(client.session, "get", fake_get)
+
+    form_page = client.open_appointment_page(SID)
+    assert form_page.form_by_id("appointment-form") is not None
+    assert len(seen) == 3
+    assert "confirmed_limit_message=1" in seen[0]
+    assert seen[1].endswith(f"/schedule/{SID}/appointment")
+    assert "confirmed_limit_message=1" in seen[2]
+
 
 def test_the_search_form_is_not_mistaken_for_the_limit_warning(monkeypatch):
     client = AisClient("a@example.com", "p", logger=lambda m: None)

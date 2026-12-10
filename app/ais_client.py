@@ -83,10 +83,6 @@ def _usable_time(value) -> bool:
     return bool(text) and text.lower() not in ("none", "null")
 
 
-def _cookie_state(cookies: http.Cookies) -> frozenset[tuple]:
-    return frozenset((c.domain, c.path, c.name, c.value, c.secure) for c in cookies.jar)
-
-
 def _response_page(response: http.Response) -> Page:
     used_proxy = getattr(response, "infos", {}).get(http.CurlInfo.USED_PROXY)
     return Page(response.text, base_url=response.url,
@@ -159,8 +155,8 @@ class PrewarmedForm:
     # speculative booking to guess a plausible time before times.json answers.
     known_times: Dict[int, List[str]] = None  # type: ignore[assignment]
     source_proxy: Optional[str] = field(default=None, repr=False)
-    source_cookies: Optional[frozenset[tuple]] = field(default=None, repr=False)
     source_user_agent: str = ""
+    source_session_generation: int = 0
 
     def age(self) -> float:
         return time.monotonic() - self.fetched_at
@@ -293,7 +289,9 @@ class AisClient:
         self._etag_lock = threading.Lock()
         # Pre-warmed booking form state, keyed by schedule_id.
         self._prewarmed: Dict[str, "PrewarmedForm"] = {}
+        self._confirmed_appointment_urls: Dict[str, str] = {}
         self._prewarm_lock = threading.Lock()
+        self._session_generation = 0
         proxy_scheme, separator, _ = times_socks_proxy.partition("://")
         self._times_socks_proxy = (
             times_socks_proxy if separator and proxy_scheme.lower() in ("socks5", "socks5h") else ""
@@ -452,6 +450,7 @@ class AisClient:
             # Devise answers an XHR with no valid session with 401. That is
             # the site talking to us -- the egress works -- and it is fixed by
             # signing in again, not by resting the account or the address.
+            self.invalidate_prewarm()
             self._log(f"HTTP 401 from {url}: session no longer valid")
             raise SessionExpired(
                 "the AIS session was rejected (HTTP 401); re-authenticating on the next sweep"
@@ -577,6 +576,7 @@ class AisClient:
         # the response format varies, but /niv always lands on /niv/groups/{id}
         # when the session is good.
         self._confirm_session()
+        self._advance_session_generation()
 
     def _confirm_session(self) -> None:
         resp = self.session.get(
@@ -661,6 +661,7 @@ class AisClient:
                 return False
             self.session.cookies.update(cookies)
             self.landing_url = payload.get("landing_url") or ""
+            self._advance_session_generation()
             return True
         except (OSError, ValueError, KeyError, AttributeError) as exc:
             self._log(f"ignoring unreadable saved session {path}: {exc}")
@@ -703,6 +704,7 @@ class AisClient:
             # otherwise be reported as a layout change. Say what it really is so
             # the log does not send you hunting for a parser bug.
             if page.form_by_id("sign_in_form"):
+                self.invalidate_prewarm()
                 raise SessionExpired(
                     "the AIS session has lapsed; re-authenticating on the next sweep"
                 )
@@ -864,6 +866,7 @@ class AisClient:
                 outcome = f"{len(days)} date(s), revalidated"
                 return days.copy(), etag
             if status == 401:
+                self.invalidate_prewarm()
                 outcome = "session no longer valid"
                 raise SessionExpired(
                     "the AIS session was rejected (HTTP 401); re-authenticating on the next sweep"
@@ -1080,7 +1083,20 @@ class AisClient:
         A reschedule first shows the "Scheduling Limit Warning" (a GET form
         with a ``confirmed_limit_message`` checkbox). Acknowledging it is a
         plain GET and does not use up a reschedule -- only the final POST does.
+        Once a confirmed URL succeeds, it is remembered per schedule so later
+        refreshes and fallbacks reach the form in a single GET.
         """
+        with self._prewarm_lock:
+            confirmed_url = self._confirmed_appointment_urls.get(schedule_id)
+        if confirmed_url:
+            page = self._get_page(
+                confirmed_url, referer=self.appointment_url(schedule_id)
+            )
+            if page.form_by_id("appointment-form") is not None:
+                return page
+            with self._prewarm_lock:
+                self._confirmed_appointment_urls.pop(schedule_id, None)
+
         for entry in (self.appointment_url(schedule_id),
                       self.schedule_continue_url(schedule_id)):
             page = self._get_page(
@@ -1089,14 +1105,18 @@ class AisClient:
             for _ in range(3):
                 if page.form_by_id("appointment-form") is not None:
                     return page
-                nxt = self._clear_interstitial(page)
+                nxt, confirmed = self._clear_interstitial(page)
                 if nxt is None:
                     break
+                if confirmed and nxt.form_by_id("appointment-form") is not None:
+                    with self._prewarm_lock:
+                        self._confirmed_appointment_urls[schedule_id] = confirmed
+                    return nxt
                 page = nxt
         raise AisError(f"could not reach appointment-form for schedule {schedule_id}")
 
-    def _clear_interstitial(self, page: Page) -> Optional[Page]:
-        """Acknowledge a consent page and return whatever comes next."""
+    def _clear_interstitial(self, page: Page) -> Tuple[Optional[Page], Optional[str]]:
+        """Acknowledge a consent page and return ``(next_page, confirmed_get_url)``."""
         # The reschedule limit warning: a GET form, acknowledged by GET.
         for form in page.forms:
             if form.method != "get" or not form.action:
@@ -1105,11 +1125,12 @@ class AisClient:
                 continue
             params = form.payload()
             params["confirmed_limit_message"] = "1"
+            confirmed_url = form.action + "?" + urlencode(params)
             self._log("acknowledging scheduling limit warning")
             return self._get_page(
-                form.action + "?" + urlencode(params),
+                confirmed_url,
                 referer=page.base_url or form.action,
-            )
+            ), confirmed_url
 
         target = None
         for form in page.forms:
@@ -1124,7 +1145,7 @@ class AisClient:
                 f"no appointment form and no consent form on "
                 f"{page.title.strip()[:60]!r}"
             )
-            return None
+            return None, None
 
         payload = target.payload()
         for f in target.fields:
@@ -1133,8 +1154,18 @@ class AisClient:
         payload.update(self._solve_captcha(page, target.action))
         self._log("acknowledging interstitial consent page")
         resp = self._post_form(target.action, payload, page)
-        return _response_page(resp)
+        return _response_page(resp), None
 
+    def _advance_session_generation(self) -> None:
+        """Mark cached forms from a previous login session as invalid."""
+        with self._prewarm_lock:
+            self._session_generation += 1
+            self._prewarmed.clear()
+            self._confirmed_appointment_urls.clear()
+
+    def _session_proxy(self, url: str) -> str:
+        scheme = urlsplit(url).scheme
+        return self.session.proxies.get(scheme) or self.session.proxies.get("all") or ""
 
     def prewarm_booking(self, schedule_id: str, force: bool = False,
                         ttl: float = 120.0) -> Optional[PrewarmedForm]:
@@ -1152,9 +1183,17 @@ class AisClient:
         """
         if not force:
             existing = self.peek_prewarmed(schedule_id, ttl)
-            if existing is not None:
+            if (
+                existing is not None
+                and existing.source_session_generation == self._session_generation
+                and (
+                    not existing.source_user_agent
+                    or existing.source_user_agent == self.session.headers.get("User-Agent", "")
+                )
+            ):
                 return existing
         try:
+            session_gen = self._session_generation
             page = self.open_appointment_page(schedule_id)
             form = page.form_by_id("appointment-form")
             if form is None:
@@ -1168,8 +1207,7 @@ class AisClient:
             if page.used_proxy is False:
                 source_proxy = ""
             elif page.used_proxy is True:
-                scheme = urlsplit(page.base_url).scheme
-                source_proxy = self.session.proxies.get(scheme) or self.session.proxies.get("all")
+                source_proxy = self._session_proxy(page.base_url) or None
             warmed = PrewarmedForm(
                 schedule_id=schedule_id,
                 action=form.action,
@@ -1179,8 +1217,8 @@ class AisClient:
                 fetched_at=time.monotonic(),
                 known_times={},
                 source_proxy=source_proxy,
-                source_cookies=_cookie_state(self.session.cookies),
                 source_user_agent=self.session.headers.get("User-Agent", ""),
+                source_session_generation=session_gen,
             )
         except (AisError, http.RequestException) as exc:
             self._log(f"prewarm failed for {schedule_id} (ignored): {exc}")
@@ -1220,7 +1258,10 @@ class AisClient:
 
     def invalidate_prewarm(self, schedule_id: Optional[str] = None) -> None:
         """Drop pre-warmed state, wholly or for one application."""
-        with self._prewarm_lock:
+        lock = getattr(self, "_prewarm_lock", None)
+        if lock is None:
+            return
+        with lock:
             if schedule_id is None:
                 self._prewarmed.clear()
             else:
@@ -1242,10 +1283,13 @@ class AisClient:
         slot.aggressive_posts = 0
         slot.confirmed_appointment = None
         if aggressive and not slot.time:
-            proxy = warmed.source_proxy or ""
-            reason = self._prewarm_miss_reason(slot, warmed, proxy, self.session)
-            if warmed.payload.get("g-recaptcha-response"):
-                reason = "prewarmed form contains a single-use CAPTCHA token"
+            if warmed.source_proxy is None:
+                reason = "form source route unknown"
+            else:
+                proxy = self._session_proxy(warmed.action)
+                reason = self._prewarm_miss_reason(slot, warmed, proxy, self.session)
+                if reason is None and warmed.payload.get("g-recaptcha-response"):
+                    reason = "prewarmed form contains a single-use CAPTCHA token"
             if reason is None:
                 return self._book_aggressive(slot, warmed, proxy, dry_run, booking_tps)
             self._log(f"aggressive booking skipped for schedule {slot.schedule_id}: {reason}")
@@ -1408,14 +1452,15 @@ class AisClient:
             return "form belongs to a different schedule"
         if not warmed.is_fresh(self._booking_prewarm_ttl):
             return self._prewarm_expiry(warmed)
-        if warmed.source_proxy is None:
-            return "form source route unknown"
-        if warmed.source_proxy != proxy:
-            return "form was fetched on a different route"
-        if warmed.source_user_agent != session.headers.get("User-Agent", ""):
+        if warmed.source_session_generation != self._session_generation:
+            return "session changed"
+        if warmed.source_user_agent and warmed.source_user_agent != session.headers.get("User-Agent", ""):
             return "user agent changed"
-        if warmed.source_cookies != _cookie_state(session.cookies):
-            return "session cookies changed"
+        if warmed.payload.get("g-recaptcha-response"):
+            if warmed.source_proxy is None:
+                return "form source route unknown"
+            if warmed.source_proxy != proxy:
+                return "form was fetched on a different route"
         return None
 
     def _book_prewarmed_form(
