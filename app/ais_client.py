@@ -29,7 +29,7 @@ import json
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -37,7 +37,7 @@ from datetime import date, datetime
 from html import unescape
 from itertools import count
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Queue
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple, Union
 from urllib.parse import urlencode, urljoin, urlsplit
 
@@ -63,6 +63,9 @@ TIME_KEY = "appointments[consulate_appointment][time]"
 AGGRESSIVE_BOOKING_TIMES = tuple(
     f"{minute // 60:02d}:{minute % 60:02d}" for minute in range(7 * 60 + 30, 11 * 60 + 31, 15)
 )
+AGGRESSIVE_MAX_IN_FLIGHT_PER_ROUTE = 4
+RETRYABLE_BOOKING_STATUSES = frozenset({502, 503, 504})
+DAYS_GATEWAY_HEDGE_DELAY = 3.0
 SITE_TIME_RE = re.compile(r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?", re.ASCII)
 BOOKING_HINT_RE = re.compile(
     r"\b(?:no longer available|not available|already taken|no (?:available )?time slots|"
@@ -290,8 +293,11 @@ class AisClient:
         # Pre-warmed booking form state, keyed by schedule_id.
         self._prewarmed: Dict[str, "PrewarmedForm"] = {}
         self._confirmed_appointment_urls: Dict[str, str] = {}
+        self._known_times: Dict[int, List[str]] = {}
         self._prewarm_lock = threading.Lock()
         self._session_generation = 0
+        self._days_direct_lock = threading.Lock()
+        self._days_hedge_delay = DAYS_GATEWAY_HEDGE_DELAY
         proxy_scheme, separator, _ = times_socks_proxy.partition("://")
         self._times_socks_proxy = (
             times_socks_proxy if separator and proxy_scheme.lower() in ("socks5", "socks5h") else ""
@@ -815,18 +821,98 @@ class AisClient:
         sibling schedule_ids of the same visa class at the same facility come
         back with an identical ETag. Callers use that to let one request answer
         for several applications instead of asking the same question N times.
+
+        When a poll gateway is configured, ``direct`` is tried first and the
+        gateway is hedged in parallel if ``direct`` stalls past
+        ``_days_hedge_delay`` (or immediately if ``direct`` fails), returning
+        whichever route answers with a valid calendar first.
         """
         gateway = self.session.poll_gateway
-        session_error = None
-        for route in ((None, gateway) if gateway is not None else (None,)):
+        if gateway is None:
             try:
-                days, etag = self._read_calendar(schedule_id, facility_id, gateway=route)
-            except SessionExpired as exc:
-                session_error = exc
-            else:
-                if days is not None:  # a valid empty calendar also ends the lookup
-                    return days, etag
+                return self._read_calendar(schedule_id, facility_id, gateway=None)
+            except SessionExpired:
+                self.invalidate_prewarm()
+                raise
+
+        results: Queue[Tuple[str, Optional[List[date]], Optional[str], Optional[Exception]]] = Queue()
+
+        def query(
+            route_gateway: Optional[http.Gateway],
+            release: Optional[Callable[[], None]] = None,
+        ) -> None:
+            name = "gateway" if route_gateway is not None else "direct"
+            days: Optional[List[date]] = None
+            etag: Optional[str] = None
+            error: Optional[Exception] = None
+            try:
+                days, etag = self._read_calendar(schedule_id, facility_id, gateway=route_gateway)
+            except Exception as exc:
+                error = exc
+            finally:
+                if release is not None:
+                    release()
+                results.put((name, days, etag, error))
+
+        if not self._days_direct_lock.acquire(blocking=False):
+            self._log(
+                f"days.json for schedule {schedule_id}, {consulate_name(facility_id)} "
+                "route=direct: skipped, previous query still in flight; using gateway"
+            )
+            try:
+                return self._read_calendar(schedule_id, facility_id, gateway=gateway)
+            except SessionExpired:
+                self.invalidate_prewarm()
+                raise
+
+        try:
+            threading.Thread(
+                target=query, args=(None, self._days_direct_lock.release), daemon=True,
+            ).start()
+        except RuntimeError:
+            self._days_direct_lock.release()
+            try:
+                return self._read_calendar(schedule_id, facility_id, gateway=gateway)
+            except SessionExpired:
+                self.invalidate_prewarm()
+                raise
+
+        in_flight = 1
+        session_error: Optional[SessionExpired] = None
+
+        try:
+            _route, days, etag, error = results.get(timeout=self._days_hedge_delay)
+            in_flight -= 1
+            if days is not None:
+                return days, etag
+            if isinstance(error, SessionExpired):
+                session_error = error
+            elif error is not None:
+                raise error
+        except Empty:
+            self._log(
+                f"days.json for schedule {schedule_id}, {consulate_name(facility_id)} "
+                f"route=direct still waiting after {self._days_hedge_delay:g}s; hedging via gateway"
+            )
+
+        try:
+            threading.Thread(target=query, args=(gateway,), daemon=True).start()
+            in_flight += 1
+        except RuntimeError:
+            pass
+
+        while in_flight > 0:
+            _route, days, etag, error = results.get()
+            in_flight -= 1
+            if days is not None:
+                return days, etag
+            if isinstance(error, SessionExpired) and session_error is None:
+                session_error = error
+            elif error is not None and not isinstance(error, SessionExpired):
+                raise error
+
         if session_error is not None:
+            self.invalidate_prewarm()
             raise session_error
         return None, None
 
@@ -866,7 +952,6 @@ class AisClient:
                 outcome = f"{len(days)} date(s), revalidated"
                 return days.copy(), etag
             if status == 401:
-                self.invalidate_prewarm()
                 outcome = "session no longer valid"
                 raise SessionExpired(
                     "the AIS session was rejected (HTTP 401); re-authenticating on the next sweep"
@@ -1226,8 +1311,10 @@ class AisClient:
 
         with self._prewarm_lock:
             previous = self._prewarmed.get(schedule_id)
+            known = dict(self._known_times)
             if previous and previous.known_times:
-                warmed.known_times = previous.known_times
+                known.update(previous.known_times)
+            warmed.known_times = known
             self._prewarmed[schedule_id] = warmed
         return warmed
 
@@ -1244,11 +1331,12 @@ class AisClient:
         """Record the time-slot roster seen at a facility.
 
         Slots come from a small fixed roster per post, so yesterday's list is a
-        good predictor of today's. Only speculative booking reads this.
+        good predictor of today's. Used by speculative and aggressive booking.
         """
         if not times:
             return
         with self._prewarm_lock:
+            self._known_times[facility_id] = list(times)
             warmed = self._prewarmed.get(schedule_id)
             if warmed is None:
                 return
@@ -1302,14 +1390,35 @@ class AisClient:
             slot, warmed, dry_run, speculative, retry_attempts=retry_attempts, retry_delay=retry_delay,
         )
 
+    def _aggressive_routes(self, primary_proxy: str) -> List[Tuple[str, str]]:
+        if self._times_socks_proxy:
+            direct = ("direct", "")
+            socks = (self._times_socks_proxy.partition("://")[0].lower(), self._times_socks_proxy)
+            return [socks, direct] if primary_proxy else [direct, socks]
+        route = urlsplit(primary_proxy).scheme if primary_proxy else "direct"
+        return [(route, primary_proxy)]
+
+    def _aggressive_candidates(self, warmed: PrewarmedForm, facility_id: int) -> Tuple[str, ...]:
+        with self._prewarm_lock:
+            persisted = list(self._known_times.get(facility_id) or [])
+        from_form = list((warmed.known_times or {}).get(facility_id) or [])
+        remembered = [
+            t for t in dict.fromkeys([*persisted, *from_form])
+            if SITE_TIME_RE.fullmatch(t)
+        ]
+        if not remembered:
+            return AGGRESSIVE_BOOKING_TIMES
+        return tuple(dict.fromkeys([*remembered, *AGGRESSIVE_BOOKING_TIMES]))
+
     def _book_aggressive(
         self, slot: Slot, warmed: PrewarmedForm, proxy: str, dry_run: bool, booking_tps: float,
     ) -> bool:
-        route = urlsplit(proxy).scheme if proxy else "direct"
-        times = AGGRESSIVE_BOOKING_TIMES
+        routes = self._aggressive_routes(proxy)
+        route_desc = "+".join(name for name, _ in routes)
+        times = self._aggressive_candidates(warmed, slot.facility_id)
         self._log(
-            f"aggressive booking for schedule {slot.schedule_id} route={route}: {slot}; "
-            f"{len(times)} candidates {times[0]}..{times[-1]}, skipping times.json, "
+            f"aggressive booking for schedule {slot.schedule_id} route={route_desc}: {slot}; "
+            f"{len(times)} candidates {times[0]}..{times[-1]} + parallel times.json, "
             f"booking_tps={booking_tps:g} POST(s)/s"
         )
         if dry_run:
@@ -1319,69 +1428,214 @@ class AisClient:
         snapshot = self._session_snapshot()
         payload = {**warmed.payload, FACILITY_KEY: str(slot.facility_id), DATE_KEY: slot.day.isoformat()}
         stop = threading.Event()
+        stop_blind = threading.Event()
         confirmation_lock = threading.Lock()
+        route_gates = [
+            threading.BoundedSemaphore(AGGRESSIVE_MAX_IN_FLIGHT_PER_ROUTE)
+            for _ in routes
+        ]
         shown = None
 
-        def readback() -> None:
+        times_result: List[Optional[List[str]]] = [None]
+        times_done = threading.Event()
+
+        def fetch_times() -> None:
+            try:
+                with http.urgent():
+                    found = self.get_available_times(slot.schedule_id, slot.facility_id, slot.day)
+            except Exception:
+                found = None
+            times_result[0] = found
+            if found is not None:
+                if found:
+                    self.remember_times(slot.schedule_id, slot.facility_id, found)
+                stop_blind.set()
+            times_done.set()
+
+        def readback(
+            route_name: str,
+            route_proxy: str,
+            existing_session: Optional[http.Session] = None,
+            confirmed_time: str = "",
+        ) -> None:
             nonlocal shown
-            with self._route_session(proxy, snapshot) as session:
-                token = self._booking_transport.set((route, session))
-                try:
-                    with self._log_booking_step(slot, "aggressive confirmation"):
-                        shown = self.current_appointment(slot.schedule_id)
-                finally:
-                    self._booking_transport.reset(token)
+            if existing_session is not None:
+                with self._log_booking_step(slot, "aggressive confirmation"):
+                    shown = self.current_appointment(slot.schedule_id)
+            else:
+                with self._route_session(route_proxy, snapshot) as session:
+                    token = self._booking_transport.set((route_name, session))
+                    try:
+                        with self._log_booking_step(slot, "aggressive confirmation"):
+                            shown = self.current_appointment(slot.schedule_id)
+                    finally:
+                        self._booking_transport.reset(token)
             if parse_site_date(shown or "") == slot.day:
                 slot.confirmed_appointment = shown
+                if confirmed_time and not slot.time:
+                    slot.time = confirmed_time
                 stop.set()
+                stop_blind.set()
 
-        def submit(candidate_time: str) -> bool:
-            if stop.is_set():
-                return False
-            candidate = Slot(slot.schedule_id, slot.facility_id, slot.day, candidate_time)
-            attempt = {**payload, TIME_KEY: candidate_time}
-            with http.urgent(), self._route_session(proxy, snapshot) as session:
-                token = self._booking_transport.set((route, session))
+        def send_post(
+            candidate: Slot,
+            attempt: Dict[str, str],
+            route_name: str,
+            route_proxy: str,
+            step_label: str,
+            gate: Optional[threading.BoundedSemaphore],
+            confirmed_time: str,
+        ) -> Tuple[Optional[http.Response], Optional[Exception]]:
+            response: Optional[http.Response] = None
+            error: Optional[Exception] = None
+            with http.urgent(), self._route_session(route_proxy, snapshot) as session:
+                token = self._booking_transport.set((route_name, session))
                 try:
-                    response, _ = self._post_booking_request(
-                        candidate, lambda: self._post_prewarmed(attempt, warmed),
-                        step=f"aggressive POST {candidate_time}",
-                    )
-                except http.RequestException:
-                    # The POST logger recorded the error. A lost response can
-                    # still mean the booking succeeded, so read back the date.
-                    return True
+                    try:
+                        response, _ = self._post_booking_request(
+                            candidate, lambda: self._post_prewarmed(attempt, warmed),
+                            step=step_label,
+                        )
+                    except http.RequestException as exc:
+                        error = exc
+                    finally:
+                        if gate is not None:
+                            gate.release()
+                    if response is not None:
+                        if response.status_code == 429:
+                            self._log(
+                                f"aggressive booking for schedule {slot.schedule_id}: "
+                                "HTTP 429; stopping new POSTs"
+                            )
+                            stop.set()
+                            stop_blind.set()
+                        elif (
+                            200 <= response.status_code < 400
+                            and not stop.is_set()
+                            and confirmation_lock.acquire(blocking=False)
+                        ):
+                            try:
+                                if not stop.is_set():
+                                    readback(
+                                        route_name, route_proxy,
+                                        existing_session=session,
+                                        confirmed_time=confirmed_time,
+                                    )
+                            finally:
+                                confirmation_lock.release()
                 finally:
                     self._booking_transport.reset(token)
-            if response.status_code == 429:
-                self._log(f"aggressive booking for schedule {slot.schedule_id}: HTTP 429; stopping new POSTs")
-                stop.set()
-            elif 200 <= response.status_code < 400 and confirmation_lock.acquire(blocking=False):
-                try:
-                    if not stop.is_set():
-                        readback()
-                finally:
-                    confirmation_lock.release()
-            return True
+            return response, error
+
+        def submit(candidate_time: str, route_index: int, urgent_exact: bool = False) -> int:
+            if stop.is_set() or (not urgent_exact and stop_blind.is_set()):
+                return 0
+            gate: Optional[threading.BoundedSemaphore] = None
+            if not urgent_exact:
+                gate = route_gates[route_index]
+                gate.acquire()
+                if stop.is_set() or stop_blind.is_set():
+                    gate.release()
+                    return 0
+
+            candidate = Slot(slot.schedule_id, slot.facility_id, slot.day, candidate_time)
+            attempt = {**payload, TIME_KEY: candidate_time}
+            route_name, route_proxy = routes[route_index]
+            step_prefix = "aggressive exact POST" if urgent_exact else "aggressive POST"
+            confirmed_time = candidate_time if urgent_exact else ""
+
+            response, error = send_post(
+                candidate, attempt, route_name, route_proxy,
+                f"{step_prefix} {candidate_time}", gate, confirmed_time,
+            )
+            sent = 1
+
+            retryable = error is not None or (
+                response is not None and response.status_code in RETRYABLE_BOOKING_STATUSES
+            )
+            if retryable and not stop.is_set() and (urgent_exact or not stop_blind.is_set()):
+                alt_index = (route_index + 1) % len(routes)
+                alt_name, alt_proxy = routes[alt_index]
+                reason = type(error).__name__ if error is not None else f"HTTP {response.status_code}"
+                self._log(
+                    f"aggressive booking for schedule {slot.schedule_id}: "
+                    f"retrying {candidate_time} on route={alt_name} after {reason}"
+                )
+                send_post(
+                    candidate, attempt, alt_name, alt_proxy,
+                    f"{step_prefix} retry {candidate_time}", None, confirmed_time,
+                )
+                sent += 1
+            return sent
+
+        threading.Thread(target=fetch_times, daemon=True).start()
 
         try:
-            with ThreadPoolExecutor(max_workers=len(times)) as pool:
+            max_workers = len(times) + len(routes) * 2 + 2
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 submissions = []
-                for candidate_time in times:
-                    # Pace POSTs separately before using the urgent transport.
-                    if not http.limiter.acquire_booking(booking_tps, stop) or stop.is_set():
+                exact_dispatched = False
+
+                def dispatch_exact() -> None:
+                    nonlocal exact_dispatched
+                    if exact_dispatched or stop.is_set() or not times_done.is_set():
+                        return
+                    found = times_result[0]
+                    if not found:
+                        exact_dispatched = True
+                        if found == []:
+                            self._log(
+                                f"aggressive booking for schedule {slot.schedule_id}: "
+                                "times.json returned no slots; stopping blind POSTs"
+                            )
+                        return
+                    exact_dispatched = True
+                    targets = found[:2]
+                    self._log(
+                        f"aggressive booking for schedule {slot.schedule_id}: "
+                        f"times.json returned {found}; prioritizing {targets} on "
+                        f"{len(routes)} route(s)"
+                    )
+                    for target_time in targets:
+                        for idx in range(len(routes)):
+                            if stop.is_set():
+                                break
+                            submissions.append(pool.submit(submit, target_time, idx, True))
+
+                for idx, candidate_time in enumerate(times):
+                    if stop.is_set() or stop_blind.is_set():
                         break
-                    submissions.append(pool.submit(submit, candidate_time))
+                    # Pace blind POSTs separately before using the urgent transport.
+                    if (
+                        not http.limiter.acquire_booking(booking_tps, stop_blind)
+                        or stop.is_set()
+                        or stop_blind.is_set()
+                    ):
+                        break
+                    submissions.append(pool.submit(submit, candidate_time, idx % len(routes), False))
+
+                dispatch_exact()
+
+                pending = set(submissions)
+                while pending:
+                    _done, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                    if not exact_dispatched and times_done.is_set() and not stop.is_set():
+                        before = len(submissions)
+                        dispatch_exact()
+                        pending.update(submissions[before:])
+
                 slot.aggressive_posts = sum(submission.result() for submission in submissions)
                 slot.post_attempted = slot.aggressive_posts > 0
-                if slot.confirmed_appointment is None:
-                    pool.submit(readback).result()
+                if not slot.post_attempted and times_result[0] == []:
+                    slot.no_time_slots = True
+                if slot.confirmed_appointment is None and slot.post_attempted:
+                    pool.submit(readback, routes[0][0], routes[0][1]).result()
         finally:
             self.invalidate_prewarm(slot.schedule_id)
 
         confirmed = slot.confirmed_appointment is not None
         self._log(
-            f"aggressive booking for schedule {slot.schedule_id} route={route}: "
+            f"aggressive booking for schedule {slot.schedule_id} route={route_desc}: "
             f"target {slot.day}, posted={slot.aggressive_posts}/{len(times)}, readback {shown or 'unavailable'}, "
             f"{'confirmed' if confirmed else 'unconfirmed'}"
         )

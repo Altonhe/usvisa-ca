@@ -141,7 +141,7 @@ def test_aggressive_booking_sends_one_telegram_outcome_per_batch(tmp_path, monke
         '<form id="appointment-form" action="/submit"></form>', used_proxy=False,
     ))
     assert client.prewarm_booking(schedule.id) is not None
-    monkeypatch.setattr(client, "get_available_times", lambda *a: pytest.fail("unexpected times.json"))
+    monkeypatch.setattr(client, "get_available_times", lambda *a: None)
     monkeypatch.setattr(client, "current_appointment", current_appointment)
     monkeypatch.setattr(http.Session, "post", post)
     monkeypatch.setattr(http.limiter, "acquire_booking", lambda tps, stop: booking_rates.append(tps) or True)
