@@ -161,3 +161,26 @@ def test_test_telegram_without_config_exits_2(tmp_path, capsys):
     path = write(tmp_path, REAL)
     assert main(["--config", str(path), "--test-telegram"]) == 2
     assert "Telegram is not configured" in capsys.readouterr().out
+
+
+def test_worker_log_does_not_interleave_under_concurrency(tmp_path, capsys):
+    import re
+    from concurrent.futures import ThreadPoolExecutor
+    from app.notifier import TelegramNotifier
+    from app.store import Store
+    from app.worker import Worker
+
+    cfg = load_config(write(tmp_path, REAL + f"\ndata_dir: {tmp_path}\n"))
+    w = Worker(cfg, Store(path=cfg.store_file), TelegramNotifier(cfg.telegram, logger=lambda m: None))
+    log_dir = tmp_path / "logs"
+
+    with log_archive.archive_console(log_dir, retention_days=2):
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(w.log, f"line-{i}") for i in range(80)]
+            for fut in futs:
+                fut.result()
+
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 80
+    pattern = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] line-\d+$")
+    assert all(pattern.match(line) for line in lines)

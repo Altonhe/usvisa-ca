@@ -63,11 +63,17 @@ TIME_KEY = "appointments[consulate_appointment][time]"
 AGGRESSIVE_BOOKING_TIMES = tuple(
     f"{minute // 60:02d}:{minute % 60:02d}" for minute in range(7 * 60 + 30, 11 * 60 + 31, 15)
 )
-AGGRESSIVE_MAX_IN_FLIGHT_PER_ROUTE = 4
+AGGRESSIVE_MAX_IN_FLIGHT_PER_ROUTE = 2
+AGGRESSIVE_BLIND_POST_TIMEOUT = 10.0
+AGGRESSIVE_EXACT_MAX_RETRIES = 3
+AGGRESSIVE_EXACT_RETRY_DELAY = 0.25
 RETRYABLE_BOOKING_STATUSES = frozenset({502, 503, 504})
 DAYS_GATEWAY_HEDGE_DELAY = 3.0
 _days_hedge_override: ContextVar[Optional[float]] = ContextVar(
     "days_hedge_override", default=None,
+)
+_times_update_callback: ContextVar[Optional[Callable[[str, List[str]], None]]] = ContextVar(
+    "times_update_callback", default=None,
 )
 
 
@@ -1094,6 +1100,7 @@ class AisClient:
         # Capture the signed-in state before launching either GET. Each route
         # gets its own cookie jar, including while the winner is being booked.
         snapshot = self._session_snapshot()
+        on_times = _times_update_callback.get()
         results: Queue[Tuple[str, Optional[List[str]], Optional[Exception], float]] = Queue()
 
         def lookup(route: str, route_proxy: str, release: Callable[[], None]) -> None:
@@ -1112,6 +1119,11 @@ class AisClient:
             finally:
                 elapsed = time.perf_counter() - started
                 release()
+                if times and on_times is not None:
+                    try:
+                        on_times(route, list(times))
+                    except Exception:
+                        pass
                 results.put((route, times, error, elapsed))
                 outcome = type(error).__name__ if error else self._times_outcome(times)
                 self._log(f"{label} route={route}: {outcome} ({elapsed:.3f}s)")
@@ -1188,7 +1200,10 @@ class AisClient:
                     out.append(text)
             return out
 
-        return clean(data.get("available_times")) or clean(data.get("business_times"))
+        return list(dict.fromkeys([
+            *clean(data.get("available_times")),
+            *clean(data.get("business_times")),
+        ]))
 
     # -- booking ---------------------------------------------------------
 
@@ -1478,25 +1493,53 @@ class AisClient:
         stop = threading.Event()
         stop_blind = threading.Event()
         confirmation_lock = threading.Lock()
+        state_lock = threading.Lock()
         route_gates = [
             threading.BoundedSemaphore(AGGRESSIVE_MAX_IN_FLIGHT_PER_ROUTE)
             for _ in routes
         ]
         shown = None
+        post_seq = 0
+        readback_covered_seq = 0
+        readback_runs = 0
+        exact_in_flight: Dict[Tuple[str, int], int] = {}
+        seen_exact_times: set[str] = set()
+        seen_exact_order: List[str] = []
 
         times_result: List[Optional[List[str]]] = [None]
         times_done = threading.Event()
+        discovered_times: Queue[Tuple[str, List[str]]] = Queue()
+
+        def on_times_update(route_name: str, found: List[str]) -> None:
+            if not found:
+                return
+            with state_lock:
+                for value in found:
+                    if value not in seen_exact_times:
+                        seen_exact_times.add(value)
+                        seen_exact_order.append(value)
+            stop_blind.set()
+            discovered_times.put((route_name, list(found)))
 
         def fetch_times() -> None:
+            token = _times_update_callback.set(on_times_update)
             try:
                 with http.urgent():
                     found = self.get_available_times(slot.schedule_id, slot.facility_id, slot.day)
             except Exception:
                 found = None
+            finally:
+                _times_update_callback.reset(token)
             times_result[0] = found
             if found is not None:
                 if found:
-                    self.remember_times(slot.schedule_id, slot.facility_id, found)
+                    with state_lock:
+                        for value in found:
+                            if value not in seen_exact_times:
+                                seen_exact_times.add(value)
+                                seen_exact_order.append(value)
+                        remembered = list(seen_exact_order)
+                    self.remember_times(slot.schedule_id, slot.facility_id, remembered)
                 stop_blind.set()
             times_done.set()
 
@@ -1506,20 +1549,27 @@ class AisClient:
             existing_session: Optional[http.Session] = None,
             confirmed_time: str = "",
         ) -> None:
-            nonlocal shown
+            nonlocal shown, readback_covered_seq, readback_runs
+            with state_lock:
+                covered = post_seq
             if existing_session is not None:
                 with self._log_booking_step(slot, "aggressive confirmation"):
-                    shown = self.current_appointment(slot.schedule_id)
+                    current = self.current_appointment(slot.schedule_id)
             else:
                 with self._route_session(route_proxy, snapshot) as session:
                     token = self._booking_transport.set((route_name, session))
                     try:
                         with self._log_booking_step(slot, "aggressive confirmation"):
-                            shown = self.current_appointment(slot.schedule_id)
+                            current = self.current_appointment(slot.schedule_id)
                     finally:
                         self._booking_transport.reset(token)
-            if parse_site_date(shown or "") == slot.day:
-                slot.confirmed_appointment = shown
+            if current is not None:
+                with state_lock:
+                    shown = current
+                    readback_runs += 1
+                    readback_covered_seq = max(readback_covered_seq, covered)
+            if parse_site_date(current or "") == slot.day:
+                slot.confirmed_appointment = current
                 if confirmed_time and not slot.time:
                     slot.time = confirmed_time
                 stop.set()
@@ -1533,15 +1583,19 @@ class AisClient:
             step_label: str,
             gate: Optional[threading.BoundedSemaphore],
             confirmed_time: str,
+            urgent_exact: bool,
         ) -> Tuple[Optional[http.Response], Optional[Exception]]:
+            nonlocal post_seq
             response: Optional[http.Response] = None
             error: Optional[Exception] = None
+            post_timeout = None if urgent_exact else min(self.timeout, AGGRESSIVE_BLIND_POST_TIMEOUT)
             with http.urgent(), self._route_session(route_proxy, snapshot) as session:
                 token = self._booking_transport.set((route_name, session))
                 try:
                     try:
                         response, _ = self._post_booking_request(
-                            candidate, lambda: self._post_prewarmed(attempt, warmed),
+                            candidate,
+                            lambda: self._post_prewarmed(attempt, warmed, timeout=post_timeout),
                             step=step_label,
                         )
                     except http.RequestException as exc:
@@ -1549,6 +1603,16 @@ class AisClient:
                     finally:
                         if gate is not None:
                             gate.release()
+                    stale_blind = False
+                    with state_lock:
+                        if (
+                            not urgent_exact
+                            and stop_blind.is_set()
+                            and candidate.time not in seen_exact_times
+                        ):
+                            stale_blind = True
+                        else:
+                            post_seq += 1
                     if response is not None:
                         if response.status_code == 429:
                             self._log(
@@ -1558,7 +1622,8 @@ class AisClient:
                             stop.set()
                             stop_blind.set()
                         elif (
-                            200 <= response.status_code < 400
+                            not stale_blind
+                            and 200 <= response.status_code < 400
                             and not stop.is_set()
                             and confirmation_lock.acquire(blocking=False)
                         ):
@@ -1588,67 +1653,149 @@ class AisClient:
 
             candidate = Slot(slot.schedule_id, slot.facility_id, slot.day, candidate_time)
             attempt = {**payload, TIME_KEY: candidate_time}
-            route_name, route_proxy = routes[route_index]
             step_prefix = "aggressive exact POST" if urgent_exact else "aggressive POST"
             confirmed_time = candidate_time if urgent_exact else ""
+            max_retries = AGGRESSIVE_EXACT_MAX_RETRIES if urgent_exact else 1
+            current_route = route_index
+            sent = 0
 
-            response, error = send_post(
-                candidate, attempt, route_name, route_proxy,
-                f"{step_prefix} {candidate_time}", gate, confirmed_time,
-            )
-            sent = 1
+            for retry_num in range(max_retries + 1):
+                route_name, route_proxy = routes[current_route]
+                step_label = (
+                    f"{step_prefix} {candidate_time}"
+                    if retry_num == 0 else f"{step_prefix} retry {candidate_time}"
+                )
+                key = (candidate_time, current_route)
+                if urgent_exact:
+                    with state_lock:
+                        exact_in_flight[key] = exact_in_flight.get(key, 0) + 1
+                attempt_started = time.perf_counter()
+                try:
+                    response, error = send_post(
+                        candidate, attempt, route_name, route_proxy,
+                        step_label, gate if retry_num == 0 else None,
+                        confirmed_time, urgent_exact,
+                    )
+                finally:
+                    if urgent_exact:
+                        with state_lock:
+                            remaining = exact_in_flight.get(key, 1) - 1
+                            if remaining > 0:
+                                exact_in_flight[key] = remaining
+                            else:
+                                exact_in_flight.pop(key, None)
+                sent += 1
 
-            retryable = error is not None or (
-                response is not None and response.status_code in RETRYABLE_BOOKING_STATUSES
-            )
-            if retryable and not stop.is_set() and (urgent_exact or not stop_blind.is_set()):
-                alt_index = (route_index + 1) % len(routes)
-                alt_name, alt_proxy = routes[alt_index]
+                retryable = error is not None or (
+                    response is not None and response.status_code in RETRYABLE_BOOKING_STATUSES
+                )
+                if (
+                    not retryable
+                    or retry_num == max_retries
+                    or stop.is_set()
+                    or (not urgent_exact and stop_blind.is_set())
+                ):
+                    break
+
+                alt_index = (current_route + 1) % len(routes)
+                if urgent_exact and len(routes) > 1:
+                    with state_lock:
+                        alt_busy = exact_in_flight.get((candidate_time, alt_index), 0) > 0
+                    if alt_busy or (retry_num > 0 and time.perf_counter() - attempt_started < 1.0):
+                        if stop.wait(AGGRESSIVE_EXACT_RETRY_DELAY):
+                            break
+                    with state_lock:
+                        alt_busy = exact_in_flight.get((candidate_time, alt_index), 0) > 0
+                    next_route = current_route if alt_busy else alt_index
+                else:
+                    if urgent_exact and time.perf_counter() - attempt_started < 1.0:
+                        if stop.wait(AGGRESSIVE_EXACT_RETRY_DELAY):
+                            break
+                    next_route = alt_index
+
+                current_route = next_route
+                next_name = routes[current_route][0]
                 reason = type(error).__name__ if error is not None else f"HTTP {response.status_code}"
+                retry_tag = f" ({retry_num + 1}/{max_retries})" if urgent_exact and max_retries > 1 else ""
                 self._log(
                     f"aggressive booking for schedule {slot.schedule_id}: "
-                    f"retrying {candidate_time} on route={alt_name} after {reason}"
+                    f"retrying {candidate_time} on route={next_name} after {reason}{retry_tag}"
                 )
-                send_post(
-                    candidate, attempt, alt_name, alt_proxy,
-                    f"{step_prefix} retry {candidate_time}", None, confirmed_time,
-                )
-                sent += 1
             return sent
 
         threading.Thread(target=fetch_times, daemon=True).start()
 
         try:
-            max_workers = len(times) + len(routes) * 2 + 2
+            max_workers = len(times) + len(routes) * 4 + 2
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 submissions = []
                 exact_dispatched = False
+                empty_logged = False
+                dispatched_exact: set[str] = set()
 
-                def dispatch_exact() -> None:
+                def submit_exact_batch(found: List[str], source_route: str = "") -> None:
                     nonlocal exact_dispatched
-                    if exact_dispatched or stop.is_set() or not times_done.is_set():
-                        return
-                    found = times_result[0]
-                    if not found:
+                    new_times = [t for t in found if t not in dispatched_exact]
+                    if not new_times:
                         exact_dispatched = True
-                        if found == []:
-                            self._log(
-                                f"aggressive booking for schedule {slot.schedule_id}: "
-                                "times.json returned no slots; stopping blind POSTs"
-                            )
                         return
-                    exact_dispatched = True
-                    targets = found[:2]
-                    self._log(
-                        f"aggressive booking for schedule {slot.schedule_id}: "
-                        f"times.json returned {found}; prioritizing {targets} on "
-                        f"{len(routes)} route(s)"
-                    )
+                    targets = new_times[:2]
+                    if not exact_dispatched:
+                        exact_dispatched = True
+                        self._log(
+                            f"aggressive booking for schedule {slot.schedule_id}: "
+                            f"times.json returned {found}; prioritizing {targets} on "
+                            f"{len(routes)} route(s)"
+                        )
+                    else:
+                        with state_lock:
+                            remembered = list(seen_exact_order)
+                        if remembered:
+                            self.remember_times(slot.schedule_id, slot.facility_id, remembered)
+                        source = f" (route={source_route})" if source_route else ""
+                        self._log(
+                            f"aggressive booking for schedule {slot.schedule_id}: "
+                            f"trailing times.json{source} returned {found}; prioritizing {targets} on "
+                            f"{len(routes)} route(s)"
+                        )
+                    dispatched_exact.update(targets)
                     for target_time in targets:
                         for idx in range(len(routes)):
                             if stop.is_set():
                                 break
                             submissions.append(pool.submit(submit, target_time, idx, True))
+
+                def dispatch_exact() -> None:
+                    nonlocal exact_dispatched, empty_logged
+                    if stop.is_set():
+                        return
+                    while True:
+                        try:
+                            source_route, batch = discovered_times.get_nowait()
+                        except Empty:
+                            break
+                        if stop.is_set():
+                            return
+                        submit_exact_batch(batch, source_route)
+                    if times_done.is_set():
+                        found = times_result[0]
+                        if found:
+                            submit_exact_batch(found)
+                        elif found == [] and not exact_dispatched and not empty_logged:
+                            exact_dispatched = True
+                            empty_logged = True
+                            self._log(
+                                f"aggressive booking for schedule {slot.schedule_id}: "
+                                "times.json returned no slots; stopping blind POSTs"
+                            )
+
+                def enqueue_new_exact(pending_set: set) -> None:
+                    if stop.is_set():
+                        return
+                    before = len(submissions)
+                    dispatch_exact()
+                    if len(submissions) > before:
+                        pending_set.update(submissions[before:])
 
                 for idx, candidate_time in enumerate(times):
                     if stop.is_set() or stop_blind.is_set():
@@ -1662,22 +1809,37 @@ class AisClient:
                         break
                     submissions.append(pool.submit(submit, candidate_time, idx % len(routes), False))
 
-                dispatch_exact()
-
                 pending = set(submissions)
-                while pending:
-                    _done, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
-                    if not exact_dispatched and times_done.is_set() and not stop.is_set():
-                        before = len(submissions)
-                        dispatch_exact()
-                        pending.update(submissions[before:])
+                enqueue_new_exact(pending)
+                active_readback = None
+                last_final_readback_seq = -1
 
-                slot.aggressive_posts = sum(submission.result() for submission in submissions)
-                slot.post_attempted = slot.aggressive_posts > 0
+                while True:
+                    while pending:
+                        done, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                        if active_readback in done:
+                            active_readback.result()
+                            active_readback = None
+                        enqueue_new_exact(pending)
+
+                    slot.aggressive_posts = sum(submission.result() for submission in submissions)
+                    slot.post_attempted = slot.aggressive_posts > 0
+                    with state_lock:
+                        current_seq = post_seq
+                        need_readback = (
+                            slot.confirmed_appointment is None
+                            and slot.post_attempted
+                            and last_final_readback_seq < current_seq
+                            and (readback_runs == 0 or readback_covered_seq < current_seq)
+                        )
+                    if not need_readback:
+                        break
+                    last_final_readback_seq = current_seq
+                    active_readback = pool.submit(readback, routes[0][0], routes[0][1])
+                    pending.add(active_readback)
+
                 if not slot.post_attempted and times_result[0] == []:
                     slot.no_time_slots = True
-                if slot.confirmed_appointment is None and slot.post_attempted:
-                    pool.submit(readback, routes[0][0], routes[0][1]).result()
         finally:
             self.invalidate_prewarm(slot.schedule_id)
 
@@ -1839,7 +2001,7 @@ class AisClient:
 
         return self._submit_booking(slot, lambda: self._post_prewarmed(payload, warmed))
 
-    def _post_prewarmed(self, payload, warmed):
+    def _post_prewarmed(self, payload, warmed, *, timeout: Optional[float] = None):
         """POST a booking using the pre-warmed form's token and referer."""
         return self._page_session.post(
             warmed.action,
@@ -1850,7 +2012,7 @@ class AisClient:
                 "X-CSRF-Token": warmed.csrf_token,
                 "Content-Type": "application/x-www-form-urlencoded",
             },
-            timeout=self.timeout,
+            timeout=self.timeout if timeout is None else timeout,
             allow_redirects=self._booking_transport.get() is None,
         )
 

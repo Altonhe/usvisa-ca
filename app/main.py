@@ -11,6 +11,7 @@ import argparse
 import os
 import signal
 import sys
+import threading
 from pathlib import Path
 from typing import List, Optional
 
@@ -28,8 +29,13 @@ from .store import Store
 from .worker import Worker
 
 
+_PRINT_LOCK = threading.Lock()
+
+
 def _print(message: str) -> None:
-    print(message, flush=True)
+    with _PRINT_LOCK:
+        sys.stdout.write(f"{message}\n")
+        sys.stdout.flush()
 
 
 PLACEHOLDERS = {

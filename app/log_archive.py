@@ -92,13 +92,15 @@ class _Tee:
         self.archive = archive
 
     def write(self, text: str) -> int:
-        written = self.stream.write(text)
-        self.archive.write(text)
+        with self.archive.lock:
+            written = self.stream.write(text)
+            self.archive.write(text)
         return written
 
     def flush(self) -> None:
-        self.stream.flush()
-        self.archive.flush()
+        with self.archive.lock:
+            self.stream.flush()
+            self.archive.flush()
 
     def __getattr__(self, name: str):
         return getattr(self.stream, name)

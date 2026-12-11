@@ -1003,6 +1003,145 @@ def test_remember_times_records_the_roster_for_later():
     assert c._prewarmed["111"].known_times[94] == ["07:15", "08:00"]
 
 
+def test_aggressive_booking_dispatches_trailing_times_json_route_slots(monkeypatch):
+    """If the trailing times.json route discovers a new slot (e.g. 10:30), POST it too."""
+    logs, posted = [], []
+    first_exact_seen = Event()
+    confirmed_slot = Event()
+    c = client()
+    c._times_socks_proxy = "socks5h://other.example:1080"
+    warmed = _warm()
+    warmed.source_proxy = ""
+    warmed.source_user_agent = c.session.headers["User-Agent"]
+
+    def fake_read_times(schedule_id, facility_id, day, session=None, **kwargs):
+        if session is not None and session.proxies:
+            assert first_exact_seen.wait(timeout=3)
+            return ["10:30"]
+        return ["10:15"]
+
+    def fake_post(session, url, *, data, **kwargs):
+        route_name, _ = c._booking_transport.get()
+        candidate = data["appointments[consulate_appointment][time]"]
+        posted.append((candidate, route_name))
+        if candidate == "10:15":
+            first_exact_seen.set()
+            return Resp(302)
+        if candidate == "10:30":
+            confirmed_slot.set()
+            return Resp(302)
+        return Resp(422)
+
+    def fake_current(sid):
+        # Hold the first readback briefly so the trailing route arrives cleanly.
+        if not confirmed_slot.is_set():
+            confirmed_slot.wait(timeout=1.0)
+        return "29 July, 2027" if confirmed_slot.is_set() else "1 November, 2027"
+
+    monkeypatch.setattr(c, "_log", logs.append)
+    monkeypatch.setattr(c, "_read_available_times", fake_read_times)
+    monkeypatch.setattr(c, "current_appointment", fake_current)
+    monkeypatch.setattr(http.Session, "post", fake_post)
+    monkeypatch.setattr(http.limiter, "acquire_booking", lambda booking_tps, stop: not stop.wait(timeout=3))
+
+    slot = Slot("111", 95, date(2027, 7, 29))
+    assert c.book_prewarmed(slot, warmed, aggressive=True, dry_run=False) is True
+    assert any(t == "10:15" for t, _ in posted)
+    assert any(t == "10:30" for t, _ in posted)
+    assert "10:15" in c._known_times[95] and "10:30" in c._known_times[95]
+    assert any("trailing times.json (route=socks5h)" in line and "10:30" in line for line in logs)
+
+
+def test_aggressive_exact_post_retries_multiple_502s_until_success(monkeypatch):
+    """Exact POSTs should retry transient 502s more than once before giving up."""
+    from app import ais_client
+
+    logs, attempts = [], []
+    c = client()
+    c._times_socks_proxy = "socks5h://other.example:1080"
+    warmed = _warm()
+    warmed.source_proxy = ""
+    warmed.source_user_agent = c.session.headers["User-Agent"]
+
+    def fake_post(session, url, *, data, **kwargs):
+        route_name, _ = c._booking_transport.get()
+        candidate = data["appointments[consulate_appointment][time]"]
+        attempts.append((candidate, route_name))
+        if candidate == "10:15":
+            # Fail the first 3 exact attempts with HTTP 502, succeed on the 4th.
+            exact_count = sum(1 for t, _ in attempts if t == "10:15")
+            if exact_count <= 3:
+                return Resp(502)
+            return Resp(302)
+        return Resp(422)
+
+    monkeypatch.setattr(ais_client, "AGGRESSIVE_EXACT_RETRY_DELAY", 0.0)
+    monkeypatch.setattr(c, "_log", logs.append)
+    monkeypatch.setattr(c, "get_available_times", lambda *a: ["10:15"])
+    monkeypatch.setattr(c, "current_appointment", lambda sid: "29 July, 2027")
+    monkeypatch.setattr(http.Session, "post", fake_post)
+    monkeypatch.setattr(http.limiter, "acquire_booking", lambda booking_tps, stop: not stop.wait(timeout=3))
+
+    slot = Slot("111", 95, date(2027, 7, 29))
+    assert c.book_prewarmed(slot, warmed, aggressive=True, dry_run=False) is True
+    assert slot.time == "10:15"
+    assert sum(1 for t, _ in attempts if t == "10:15") >= 4
+    assert any("retrying 10:15" in line and "(2/3)" in line for line in logs)
+
+
+def test_aggressive_booking_skips_stale_blind_readback_and_redundant_final_readback(monkeypatch):
+    """Stale blind POSTs use a capped timeout and skip readbacks; exact readback isn't repeated."""
+    from app import ais_client
+
+    blind_started = Event()
+    exact_started = Event()
+    times_done = Event()
+    timeouts_seen = {}
+    readbacks = []
+    c = client()
+    c.timeout = 30
+    warmed = _warm()
+    warmed.source_proxy = ""
+    warmed.source_user_agent = c.session.headers["User-Agent"]
+
+    def fake_times(*args):
+        assert blind_started.wait(timeout=3)
+        times_done.set()
+        return ["10:15"]
+
+    def reserve(booking_tps, stop):
+        if not blind_started.is_set():
+            return True
+        assert stop.wait(timeout=3)
+        return False
+
+    def fake_post(session, url, *, data, timeout=None, **kwargs):
+        candidate = data["appointments[consulate_appointment][time]"]
+        timeouts_seen[candidate] = timeout
+        if candidate != "10:15":
+            blind_started.set()
+            assert exact_started.wait(timeout=3)
+            return Resp(302)
+        exact_started.set()
+        return Resp(302)
+
+    def fake_current(sid):
+        readbacks.append(sid)
+        return "1 November, 2027"
+
+    monkeypatch.setattr(c, "get_available_times", fake_times)
+    monkeypatch.setattr(c, "current_appointment", fake_current)
+    monkeypatch.setattr(http.Session, "post", fake_post)
+    monkeypatch.setattr(http.limiter, "acquire_booking", reserve)
+
+    slot = Slot("111", 95, date(2027, 7, 29))
+    assert c.book_prewarmed(slot, warmed, aggressive=True, dry_run=False) is False
+    assert timeouts_seen["07:30"] == ais_client.AGGRESSIVE_BLIND_POST_TIMEOUT
+    assert timeouts_seen["10:15"] == 30
+    # Only one readback from the exact 10:15 POST; neither stale blind 07:30 nor final fallback repeats it.
+    assert readbacks == ["111"]
+
+
 # ---------------------------------------------------------------------------
 # Adaptive interval, keyed on consulate-local time
 # ---------------------------------------------------------------------------
@@ -1118,6 +1257,7 @@ def test_watched_consulates_covers_applications_and_groups(tmp_path):
     ({"available_times": ["None", "null", ""], "business_times": []}, []),
     ({"available_times": [None, "08:15"], "business_times": []}, ["08:15"]),
     ({"available_times": [], "business_times": ["09:00"]}, ["09:00"]),
+    ({"available_times": ["10:15"], "business_times": ["10:15", "10:30"]}, ["10:15", "10:30"]),
 ])
 def test_null_time_slots_are_not_times(monkeypatch, payload, expected):
     """times.json answering [null] must read as 'no slot', never as 'None'."""

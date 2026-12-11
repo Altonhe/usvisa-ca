@@ -18,6 +18,7 @@ Design notes worth knowing:
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 import traceback
@@ -127,12 +128,15 @@ class Worker:
         self._done_streak: int = 0
         # Execution hints from the plugged-in consulate strategy for the current sweep.
         self._active_sweep_plan: Optional[SweepPlan] = None
+        self._log_lock = threading.Lock()
 
     # -- logging ---------------------------------------------------------
 
     def log(self, message: str) -> None:
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        print(f"[{stamp}] {message}", flush=True)
+        with self._log_lock:
+            sys.stdout.write(f"[{stamp}] {message}\n")
+            sys.stdout.flush()
         self.store.add_log(message)
 
     # -- lifecycle -------------------------------------------------------
