@@ -205,3 +205,183 @@ def test_zero_hedge_delay_races_direct_and_gateway_immediately(monkeypatch):
         assert any("racing direct+gateway" in line for line in logs)
     finally:
         release_direct.set()
+
+
+def test_zero_hedge_delay_races_direct_gateway_and_socks5(monkeypatch):
+    from app import ais_client
+
+    logs = []
+    seen_gateway = {}
+    release_slow = Event()
+    all_started = Barrier(3, timeout=3)
+    c = AisClient(
+        "a@example.com", "p", logger=logs.append,
+        times_socks_proxy="socks5h://proxy.invalid:1080",
+    )
+    gateway = c.session.poll_gateway = http.Gateway("https://gateway.invalid", "key")
+
+    class Resp:
+        def __init__(self, payload, etag):
+            self.status_code = 200
+            self._payload = payload
+            self.headers = {"ETag": etag}
+
+        def json(self):
+            return self._payload
+
+    def fake_session_get(self, url, headers, timeout, allow_redirects, **kwargs):
+        if kwargs.get("gateway") is gateway:
+            seen_gateway["timeout"] = timeout
+            seen_gateway["attempts"] = kwargs.get("attempts")
+            all_started.wait()
+            assert release_slow.wait(timeout=3)
+            return Resp([{"date": "2027-07-29"}], 'W/"gw"')
+        if self.proxies:
+            all_started.wait()
+            self.site_replies += 1
+            return Resp([{"date": "2026-12-18"}], 'W/"socks"')
+        all_started.wait()
+        assert release_slow.wait(timeout=3)
+        return Resp([{"date": "2027-07-29"}], 'W/"dir"')
+
+    monkeypatch.setattr(http.Session, "get", fake_session_get)
+    try:
+        with http.urgent(), days_hedge_delay(0.0):
+            days, etag = c.get_available_days_meta("111", VAN)
+        assert [d.isoformat() for d in days] == ["2026-12-18"]
+        assert etag == 'W/"socks"'
+        assert seen_gateway == {
+            "timeout": ais_client.DAYS_BURST_ATTEMPT_TIMEOUT,
+            "attempts": 2,
+        }
+        assert c.session.site_replies >= 1
+        assert any("racing direct+gateway+socks5h" in line for line in logs)
+    finally:
+        release_slow.set()
+
+
+def test_zero_hedge_delay_starts_deferred_gateway_once_previous_query_finishes(monkeypatch):
+    logs = []
+    gateway_skipped = Event()
+    release_direct = Event()
+
+    def log(line):
+        logs.append(line)
+        if "route=gateway: skipped, previous query still in flight" in line:
+            gateway_skipped.set()
+
+    c = AisClient("a@example.com", "p", logger=log)
+    gateway = c.session.poll_gateway = http.Gateway("https://gateway.invalid", "key")
+
+    class Resp:
+        def __init__(self, payload, etag):
+            self.status_code = 200
+            self._payload = payload
+            self.headers = {"ETag": etag}
+
+        def json(self):
+            return self._payload
+
+    def fake_get(url, headers, timeout, allow_redirects, **kwargs):
+        if kwargs.get("gateway") is gateway:
+            return Resp([{"date": "2026-12-18"}], 'W/"gw"')
+        assert release_direct.wait(timeout=3)
+        return Resp([{"date": "2027-07-29"}], 'W/"dir"')
+
+    monkeypatch.setattr(c.session, "get", fake_get)
+    # Simulate a previous pre-mark gateway query still holding the lock at :00.
+    assert c._days_gateway_lock.acquire(blocking=False)
+    released = False
+
+    def release_after_skip():
+        nonlocal released
+        if gateway_skipped.wait(timeout=3):
+            c._days_gateway_lock.release()
+            released = True
+
+    import threading
+    threading.Thread(target=release_after_skip, daemon=True).start()
+    try:
+        with http.urgent(), days_hedge_delay(0.0):
+            days, etag = c.get_available_days_meta("111", VAN)
+        assert [d.isoformat() for d in days] == ["2026-12-18"]
+        assert etag == 'W/"gw"'
+        assert any("route=gateway: skipped, previous query still in flight" in line for line in logs)
+        assert any("route=gateway: started after previous query finished" in line for line in logs)
+    finally:
+        release_direct.set()
+        if not released and c._days_gateway_lock.locked():
+            c._days_gateway_lock.release()
+
+
+def test_zero_hedge_delay_fires_fresh_staggered_hedge_when_wave1_stalls(monkeypatch):
+    from app import ais_client
+
+    logs = []
+    hedge_timeouts = []
+    release_wave1 = Event()
+    c = AisClient("a@example.com", "p", logger=logs.append)
+    c._days_burst_hedge_interval = 0.05
+
+    class Resp:
+        def __init__(self, payload, etag):
+            self.status_code = 200
+            self._payload = payload
+            self.headers = {"ETag": etag}
+
+        def json(self):
+            return self._payload
+
+    def fake_session_get(self, url, headers, timeout, allow_redirects, **kwargs):
+        if self is c.session:
+            assert release_wave1.wait(timeout=3)
+            return Resp([{"date": "2027-07-29"}], 'W/"w1"')
+        hedge_timeouts.append(timeout)
+        return Resp([{"date": "2026-12-18"}], 'W/"w2"')
+
+    monkeypatch.setattr(http.Session, "get", fake_session_get)
+    try:
+        with http.urgent(), days_hedge_delay(0.0):
+            days, etag = c.get_available_days_meta("111", VAN)
+        assert [d.isoformat() for d in days] == ["2026-12-18"]
+        assert etag == 'W/"w2"'
+        assert hedge_timeouts == [ais_client.DAYS_BURST_ATTEMPT_TIMEOUT]
+        assert any("hedging fresh direct" in line for line in logs)
+        assert any("route=direct(hedge) HTTP 200" in line for line in logs)
+    finally:
+        release_wave1.set()
+
+
+def test_days_json_logs_http_attempt_trace_only_when_slow_or_failed(monkeypatch):
+    from app import ais_client
+
+    logs = []
+    c = AisClient("a@example.com", "p", logger=logs.append)
+    c.session.attempts = 1
+
+    class RawResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+            self.headers = {}
+            self.infos = {http.CurlInfo.USED_PROXY: 0, http.CurlInfo.NUM_CONNECTS: 1}
+            self.redirect_count = 0
+
+        def json(self):
+            return self._payload
+
+    statuses = iter([200, 503])
+    monkeypatch.setattr(
+        http._curl.Session, "request",
+        lambda self, method, *a, **kw: RawResp(next(statuses), [{"date": "2026-12-18"}]),
+    )
+
+    # Fast 200 stays concise (no HTTP attempt trace spam).
+    monkeypatch.setattr(ais_client, "DAYS_SLOW_TRACE_THRESHOLD", 60.0)
+    assert c.get_available_days("111", VAN) == [__import__("datetime").date(2026, 12, 18)]
+    assert not any("route=direct HTTP attempt" in line for line in logs)
+
+    # Failed response (or slow response) emits the full HTTP attempt breakdown.
+    assert c.get_available_days("111", VAN) is None
+    assert any("route=direct HTTP attempt 1/1:" in line for line in logs)
+    assert any("route=direct HTTP summary:" in line for line in logs)
