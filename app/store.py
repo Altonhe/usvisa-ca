@@ -279,6 +279,7 @@ class Store:
         self.worker_error = ""
         self.log: List[str] = []
         self.restored_from: Optional[str] = None
+        self._known_times: Dict[int, List[str]] = {}
 
     # -- registration ----------------------------------------------------
 
@@ -381,6 +382,20 @@ class Store:
 
     # -- reads -----------------------------------------------------------
 
+    def known_times(self) -> Dict[int, List[str]]:
+        with self._lock:
+            return {fid: list(times) for fid, times in self._known_times.items() if times}
+
+    def record_known_times(self, facility_id: int, times: List[str]) -> List[str]:
+        cleaned = [str(t).strip() for t in times if isinstance(t, str) and t.strip()]
+        if not cleaned:
+            return []
+        with self._lock:
+            previous = self._known_times.get(int(facility_id)) or []
+            merged = list(dict.fromkeys([*cleaned, *previous]))[:20]
+            self._known_times[int(facility_id)] = merged
+            return list(merged)
+
     def booked_schedule_ids(self) -> List[str]:
         with self._lock:
             return [
@@ -427,6 +442,12 @@ class Store:
         with self._lock:
             payload = self.snapshot()
             payload["log"] = list(self.log)      # persist in chronological order
+            if self._known_times:
+                payload["known_times"] = {
+                    str(fid): list(times)
+                    for fid, times in sorted(self._known_times.items())
+                    if times
+                }
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(self.path.suffix + ".tmp")
@@ -474,5 +495,16 @@ class Store:
             restored_log = raw.get("log") or []
             if isinstance(restored_log, list):
                 self.log = [str(x) for x in restored_log][-self.log_limit:]
+            restored_times = raw.get("known_times") or {}
+            if isinstance(restored_times, dict):
+                for raw_fid, raw_list in restored_times.items():
+                    try:
+                        fid = int(raw_fid)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(raw_list, list):
+                        cleaned = [str(t).strip() for t in raw_list if isinstance(t, str) and t.strip()]
+                        if cleaned:
+                            self._known_times[fid] = list(dict.fromkeys(cleaned))[:20]
             self.restored_from = raw.get("generated_at")
-        return bool(self._accounts)
+        return bool(self._accounts or self._known_times)

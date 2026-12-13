@@ -252,7 +252,7 @@ def test_zero_hedge_delay_races_direct_gateway_and_socks5(monkeypatch):
         assert etag == 'W/"socks"'
         assert seen_gateway == {
             "timeout": ais_client.DAYS_BURST_ATTEMPT_TIMEOUT,
-            "attempts": 2,
+            "attempts": 1,
         }
         assert c.session.site_replies >= 1
         assert any("racing direct+gateway+socks5h" in line for line in logs)

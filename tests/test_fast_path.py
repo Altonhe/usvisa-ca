@@ -1068,9 +1068,11 @@ def test_aggressive_exact_post_retries_multiple_502s_until_success(monkeypatch):
         candidate = data["appointments[consulate_appointment][time]"]
         attempts.append((candidate, route_name))
         if candidate == "10:15":
-            # Fail the first 3 exact attempts with HTTP 502, succeed on the 4th.
+            # Fail the first 5 exact attempts across both routes with HTTP 502;
+            # by pigeonhole principle at least one worker must reach retry (2/3)
+            # before the 6th attempt succeeds.
             exact_count = sum(1 for t, _ in attempts if t == "10:15")
-            if exact_count <= 3:
+            if exact_count <= 5:
                 return Resp(502)
             return Resp(302)
         return Resp(422)
@@ -1085,7 +1087,7 @@ def test_aggressive_exact_post_retries_multiple_502s_until_success(monkeypatch):
     slot = Slot("111", 95, date(2027, 7, 29))
     assert c.book_prewarmed(slot, warmed, aggressive=True, dry_run=False) is True
     assert slot.time == "10:15"
-    assert sum(1 for t, _ in attempts if t == "10:15") >= 4
+    assert sum(1 for t, _ in attempts if t == "10:15") >= 6
     assert any("retrying 10:15" in line and "(2/3)" in line for line in logs)
 
 
@@ -1140,6 +1142,81 @@ def test_aggressive_booking_skips_stale_blind_readback_and_redundant_final_readb
     assert timeouts_seen["10:15"] == 30
     # Only one readback from the exact 10:15 POST; neither stale blind 07:30 nor final fallback repeats it.
     assert readbacks == ["111"]
+
+
+def test_aggressive_booking_skips_midflight_blind_readback_after_first_empty_times_route(monkeypatch):
+    """Once any times.json route returns [], blind POSTs must not trigger mid-flight readbacks."""
+    first_empty_logged = Event()
+    blind_finished = Event()
+    readbacks = []
+
+    def log(line):
+        if "route=socks5h: no time slots" in line:
+            first_empty_logged.set()
+
+    c = AisClient(
+        "a@example.com", "p", logger=log,
+        times_socks_proxy="socks5h://other.example:1080",
+    )
+    warmed = _warm()
+    warmed.source_proxy = ""
+    warmed.source_user_agent = c.session.headers["User-Agent"]
+
+    def fake_read_times(schedule_id, facility_id, day, session=None, **kwargs):
+        if session is not None and session.proxies:
+            return []
+        assert blind_finished.wait(timeout=3)
+        return []
+
+    reservations = []
+
+    def reserve(booking_tps, stop):
+        reservations.append(1)
+        if len(reservations) == 1:
+            return True
+        assert stop.wait(timeout=3)
+        return False
+
+    def fake_post(session, url, *, data, **kwargs):
+        assert first_empty_logged.wait(timeout=3)
+        blind_finished.set()
+        return Resp(302)
+
+    def fake_current(sid):
+        readbacks.append(sid)
+        return "1 November, 2027"
+
+    monkeypatch.setattr(c, "_read_available_times", fake_read_times)
+    monkeypatch.setattr(c, "current_appointment", fake_current)
+    monkeypatch.setattr(http.Session, "post", fake_post)
+    monkeypatch.setattr(http.limiter, "acquire_booking", reserve)
+
+    slot = Slot("111", 95, date(2027, 7, 29))
+    assert c.book_prewarmed(slot, warmed, aggressive=True, dry_run=False) is False
+    # Mid-flight readback was skipped after socks5h reported []; only one final safety readback ran.
+    assert readbacks == ["111"]
+
+
+def test_known_times_persisted_in_store_and_prioritized_after_restart(tmp_path):
+    store_path = tmp_path / "store.json"
+    store1 = Store(path=store_path)
+    c1 = AisClient(
+        "a@example.com", "p",
+        known_times=store1.known_times(),
+        on_remember_times=store1.record_known_times,
+    )
+    c1.remember_times("111", 95, ["10:15", "10:30"])
+    c1.remember_times("111", 95, ["10:45"])
+    assert c1._known_times[95] == ["10:45", "10:15", "10:30"]
+    assert store1.save() is True
+
+    # Simulate container restart: new Store + new AisClient restore Vancouver's remembered times.
+    store2 = Store(path=store_path)
+    assert store2.load() is True
+    assert store2.known_times() == {95: ["10:45", "10:15", "10:30"]}
+    c2 = AisClient("a@example.com", "p", known_times=store2.known_times())
+    candidates = c2._aggressive_candidates(_warm(), 95)
+    assert candidates[:3] == ("10:45", "10:15", "10:30")
 
 
 # ---------------------------------------------------------------------------

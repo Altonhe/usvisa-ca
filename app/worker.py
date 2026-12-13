@@ -1159,6 +1159,8 @@ class Worker:
                 self.config.network.proxy if self.config.network.direct_fallback else ""
             ),
             booking_prewarm_ttl=self.config.booking_prewarm_ttl,
+            known_times=self.store.known_times(),
+            on_remember_times=self.store.record_known_times,
         )
         session_path = self._session_path(account.name)
         resumed = False
@@ -1477,6 +1479,10 @@ class Worker:
                 )
                 with http.urgent():
                     times = client.get_available_times(member, facility_id, day)
+                if times:
+                    remember = getattr(client, "remember_times", None)
+                    if callable(remember):
+                        remember(member, facility_id, times)
                 if times is None:
                     lookup_failed = True
                 per_member_times[member] = times or []

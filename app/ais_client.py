@@ -70,7 +70,7 @@ AGGRESSIVE_EXACT_RETRY_DELAY = 0.25
 RETRYABLE_BOOKING_STATUSES = frozenset({502, 503, 504})
 DAYS_GATEWAY_HEDGE_DELAY = 3.0
 DAYS_BURST_HEDGE_INTERVAL = 8.0
-DAYS_BURST_ATTEMPT_TIMEOUT = 12.0
+DAYS_BURST_ATTEMPT_TIMEOUT = 25.0
 DAYS_SLOW_TRACE_THRESHOLD = 3.0
 _days_hedge_override: ContextVar[Optional[float]] = ContextVar(
     "days_hedge_override", default=None,
@@ -300,6 +300,8 @@ class AisClient:
         logger: Optional[Callable[[str], None]] = None,
         times_socks_proxy: str = "",
         booking_prewarm_ttl: float = 120.0,
+        known_times: Optional[Dict[int, List[str]]] = None,
+        on_remember_times: Optional[Callable[[int, List[str]], None]] = None,
     ):
         if not email or not password:
             raise AisError("account email/password are not configured")
@@ -318,7 +320,12 @@ class AisClient:
         # Pre-warmed booking form state, keyed by schedule_id.
         self._prewarmed: Dict[str, "PrewarmedForm"] = {}
         self._confirmed_appointment_urls: Dict[str, str] = {}
-        self._known_times: Dict[int, List[str]] = {}
+        self._known_times: Dict[int, List[str]] = {
+            int(fid): [t for t in dict.fromkeys(ts) if SITE_TIME_RE.fullmatch(t)][:20]
+            for fid, ts in (known_times or {}).items()
+            if ts
+        }
+        self._on_remember_times = on_remember_times
         self._prewarm_lock = threading.Lock()
         self._session_generation = 0
         self._days_direct_lock = threading.Lock()
@@ -964,7 +971,7 @@ class AisClient:
             ]
             if gateway is not None:
                 route_specs.append(
-                    ("gateway", gateway, self._days_gateway_lock, "", False, burst_timeout, 2),
+                    ("gateway", gateway, self._days_gateway_lock, "", False, burst_timeout, 1),
                 )
             if socks_proxy:
                 route_specs.append(
@@ -1008,7 +1015,7 @@ class AisClient:
                         return self._read_calendar(
                             schedule_id, facility_id, gateway=gateway,
                             timeout=burst_timeout if gateway is not None else None,
-                            attempts=2 if gateway is not None else None,
+                            attempts=1 if gateway is not None else None,
                         )
                     except SessionExpired:
                         self.invalidate_prewarm()
@@ -1315,7 +1322,7 @@ class AisClient:
             finally:
                 elapsed = time.perf_counter() - started
                 release()
-                if times and on_times is not None:
+                if times is not None and on_times is not None:
                     try:
                         on_times(route, list(times))
                     except Exception:
@@ -1592,16 +1599,23 @@ class AisClient:
         Slots come from a small fixed roster per post, so yesterday's list is a
         good predictor of today's. Used by speculative and aggressive booking.
         """
-        if not times:
+        cleaned = [t for t in dict.fromkeys(times) if SITE_TIME_RE.fullmatch(t)]
+        if not cleaned:
             return
         with self._prewarm_lock:
-            self._known_times[facility_id] = list(times)
+            previous = self._known_times.get(facility_id) or []
+            merged = list(dict.fromkeys([*cleaned, *previous]))[:20]
+            self._known_times[facility_id] = merged
             warmed = self._prewarmed.get(schedule_id)
-            if warmed is None:
-                return
-            if warmed.known_times is None:
-                warmed.known_times = {}
-            warmed.known_times[facility_id] = list(times)
+            if warmed is not None:
+                if warmed.known_times is None:
+                    warmed.known_times = {}
+                warmed.known_times[facility_id] = list(merged)
+        if self._on_remember_times is not None:
+            try:
+                self._on_remember_times(facility_id, list(merged))
+            except Exception:
+                pass
 
     def invalidate_prewarm(self, schedule_id: Optional[str] = None) -> None:
         """Drop pre-warmed state, wholly or for one application."""
@@ -1704,10 +1718,12 @@ class AisClient:
 
         times_result: List[Optional[List[str]]] = [None]
         times_done = threading.Event()
+        times_empty_seen = threading.Event()
         discovered_times: Queue[Tuple[str, List[str]]] = Queue()
 
         def on_times_update(route_name: str, found: List[str]) -> None:
             if not found:
+                times_empty_seen.set()
                 return
             with state_lock:
                 for value in found:
@@ -1799,16 +1815,18 @@ class AisClient:
                     finally:
                         if gate is not None:
                             gate.release()
-                    stale_blind = False
+                    skip_blind_readback = False
                     with state_lock:
                         if (
                             not urgent_exact
                             and stop_blind.is_set()
                             and candidate.time not in seen_exact_times
                         ):
-                            stale_blind = True
+                            skip_blind_readback = True
                         else:
                             post_seq += 1
+                            if not urgent_exact and times_empty_seen.is_set():
+                                skip_blind_readback = True
                     if response is not None:
                         if response.status_code == 429:
                             self._log(
@@ -1818,7 +1836,7 @@ class AisClient:
                             stop.set()
                             stop_blind.set()
                         elif (
-                            not stale_blind
+                            not skip_blind_readback
                             and 200 <= response.status_code < 400
                             and not stop.is_set()
                             and confirmation_lock.acquire(blocking=False)
