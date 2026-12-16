@@ -562,7 +562,7 @@ def test_worker_prewarm_refreshes_ahead_of_expiry_margin(tmp_path):
             seen_ttls.append((schedule_id, ttl))
 
     from app.ais_client import Schedule
-    from app.config import Application, Target
+    from app.config import Account, Application, Target, Target
     app = Application(schedule_id="111", label="x", target=Target(consulates=[TRT]))
     sched = Schedule(id="111", action_label="Reschedule Appointment", continue_url="/x")
     w_long._discovery_cache["A"] = (0.0, [(app, sched)])
@@ -800,23 +800,26 @@ def test_aggressive_booking_posts_each_candidate_in_parallel_then_reads_back(mon
     assert set(routes_seen) == {"direct", "socks5h"}
     assert readbacks == [c.continue_actions_url("111")]
     assert slot.post_attempted
-    # 17 candidates + 1 alternate-route retry after the Timeout on 07:30.
-    assert slot.aggressive_posts == 18
+    # 17 blind candidates, with no blind retry storm after the Timeout on 07:30.
+    assert slot.aggressive_posts == 17
     assert slot.confirmed_appointment == (shown if confirmed else None)
     assert slot.time == ""
     assert c.peek_prewarmed("111", 120) is None
     responses = [line for line in logs if "booking POST response" in line]
-    assert len(responses) == 18
+    assert len(responses) == 17
     assert any("HTTP n/a error=Timeout" in line and line.endswith("07:30") for line in responses)
-    assert any("retrying 07:30 on route=socks5h after Timeout" in line for line in logs)
+    assert not any("retrying 07:30" in line for line in logs)
     assert any('HTTP 422' in line and 'site_message=["Time no longer available"]' in line
                and line.endswith("11:30") for line in responses)
     assert any("booking_tps=1 POST(s)/s" in line for line in logs)
-    assert any("posted=18/17" in line for line in logs)
+    assert any("posted=17/17" in line for line in logs)
 
 
 def test_aggressive_booking_retries_502_on_alternate_route(monkeypatch):
+    from app import ais_client
+
     logs, attempts = [], []
+    direct_first_done = Event()
     c = client()
     c._times_socks_proxy = "socks5h://other.example:1080"
     c.session.proxies.update({"http": c._times_socks_proxy, "https": c._times_socks_proxy})
@@ -828,17 +831,22 @@ def test_aggressive_booking_retries_502_on_alternate_route(monkeypatch):
         route_name, _ = c._booking_transport.get()
         candidate = data["appointments[consulate_appointment][time]"]
         attempts.append((candidate, route_name))
-        if candidate == "10:00" and route_name == "socks5h":
-            return Resp(502)
         if candidate == "10:00" and route_name == "direct":
+            if not direct_first_done.is_set():
+                direct_first_done.set()
+                return Resp(422)
             return Resp(302)
+        if candidate == "10:00" and route_name == "socks5h":
+            assert direct_first_done.wait(timeout=3)
+            return Resp(502)
         return Resp(422)
 
+    monkeypatch.setattr(ais_client, "AGGRESSIVE_EXACT_RETRY_DELAY", 0.0)
     monkeypatch.setattr(c, "_log", logs.append)
-    monkeypatch.setattr(c, "get_available_times", lambda *a: None)
+    monkeypatch.setattr(c, "get_available_times", lambda *a: ["10:00"])
     monkeypatch.setattr(c, "current_appointment", lambda sid: "29 July, 2027")
     monkeypatch.setattr(http.Session, "post", fake_post)
-    monkeypatch.setattr(http.limiter, "acquire_booking", lambda *a: True)
+    monkeypatch.setattr(http.limiter, "acquire_booking", lambda booking_tps, stop: not stop.wait(timeout=3))
 
     assert c.book_prewarmed(Slot("111", 94, date(2027, 7, 29)), warmed, aggressive=True, dry_run=False)
     assert ("10:00", "socks5h") in attempts
@@ -965,7 +973,7 @@ def test_aggressive_booking_uses_rate_limit_and_stops_pending_posts(monkeypatch,
     with http.urgent():
         assert c.book_prewarmed(slot, warmed, aggressive=True, dry_run=False) is (status == 302)
     assert 1 <= len(reservations) <= 2
-    assert posts == ["07:30"]
+    assert posts == ["08:00"]
     assert slot.aggressive_posts == 1
     assert readbacks == ["111"]
 
@@ -1138,9 +1146,9 @@ def test_aggressive_booking_skips_stale_blind_readback_and_redundant_final_readb
 
     slot = Slot("111", 95, date(2027, 7, 29))
     assert c.book_prewarmed(slot, warmed, aggressive=True, dry_run=False) is False
-    assert timeouts_seen["07:30"] == ais_client.AGGRESSIVE_BLIND_POST_TIMEOUT
+    assert timeouts_seen["08:00"] == ais_client.AGGRESSIVE_BLIND_POST_TIMEOUT
     assert timeouts_seen["10:15"] == 30
-    # Only one readback from the exact 10:15 POST; neither stale blind 07:30 nor final fallback repeats it.
+    # Only one readback from the exact 10:15 POST; neither stale blind 08:00 nor final fallback repeats it.
     assert readbacks == ["111"]
 
 
@@ -1217,6 +1225,150 @@ def test_known_times_persisted_in_store_and_prioritized_after_restart(tmp_path):
     c2 = AisClient("a@example.com", "p", known_times=store2.known_times())
     candidates = c2._aggressive_candidates(_warm(), 95)
     assert candidates[:3] == ("10:45", "10:15", "10:30")
+
+
+def test_aggressive_default_candidates_spread_across_morning():
+    c = client()
+    candidates = c._aggressive_candidates(_warm(), 95)
+    assert len(candidates) == 17
+    assert candidates[:5] == ("08:00", "09:00", "10:00", "10:15", "10:30")
+    assert set(candidates) == {
+        f"{m // 60:02d}:{m % 60:02d}" for m in range(7 * 60 + 30, 11 * 60 + 31, 15)
+    }
+
+
+def test_aggressive_booking_does_not_retry_blind_502_and_stops_on_first_empty_times_route(monkeypatch):
+    """Blind POSTs never retry 502s, and the first empty times.json route halts further blind POSTs."""
+    first_empty = Event()
+    release_direct_times = Event()
+    posted = []
+
+    c = AisClient(
+        "a@example.com", "p",
+        times_socks_proxy="socks5h://other.example:1080",
+    )
+    warmed = _warm()
+    warmed.source_proxy = ""
+    warmed.source_user_agent = c.session.headers["User-Agent"]
+
+    def fake_read_times(schedule_id, facility_id, day, session=None, **kwargs):
+        if session is not None and session.proxies:
+            return []
+        assert first_empty.wait(timeout=3)
+        assert release_direct_times.wait(timeout=3)
+        return []
+
+    reservations = []
+
+    def reserve(booking_tps, stop):
+        reservations.append(1)
+        if len(reservations) == 1:
+            return True
+        # Second reservation must wake on stop_blind from socks5h returning [] BEFORE direct returns.
+        assert stop.wait(timeout=3)
+        first_empty.set()
+        release_direct_times.set()
+        return False
+
+    def fake_post(session, url, *, data, **kwargs):
+        posted.append(data["appointments[consulate_appointment][time]"])
+        return Resp(502)
+
+    monkeypatch.setattr(c, "_read_available_times", fake_read_times)
+    monkeypatch.setattr(c, "current_appointment", lambda sid: "1 November, 2027")
+    monkeypatch.setattr(http.Session, "post", fake_post)
+    monkeypatch.setattr(http.limiter, "acquire_booking", reserve)
+
+    slot = Slot("111", 95, date(2027, 7, 29))
+    assert c.book_prewarmed(slot, warmed, aggressive=True, dry_run=False) is False
+    # Only the single pre-empty blind POST ran, with zero 502 retries.
+    assert posted == ["08:00"]
+
+
+def test_times_json_races_gateway_alongside_direct(monkeypatch):
+    """When poll_gateway is configured, times.json races gateway in parallel with direct."""
+    logs = []
+    release_direct = Event()
+    both_started = Barrier(2, timeout=3)
+    c = AisClient("a@example.com", "p", logger=logs.append)
+    gateway = c.session.poll_gateway = http.Gateway("https://gateway.invalid", "key")
+
+    def fake_json_meta(url, referer="", session=None, gateway=None):
+        both_started.wait()
+        if gateway is not None:
+            return {"available_times": ["10:15"], "business_times": ["10:15", "10:30"]}, None, False
+        assert release_direct.wait(timeout=3)
+        return {"available_times": [], "business_times": []}, None, False
+
+    monkeypatch.setattr(c, "_get_json_meta", fake_json_meta)
+    try:
+        assert c.get_available_times("111", 95, date(2027, 7, 29)) == ["10:15", "10:30"]
+        assert any("winner=gateway" in line for line in logs)
+    finally:
+        release_direct.set()
+
+
+def test_facility_roster_learned_offpeak_persists_and_guides_aggressive_candidates(tmp_path):
+    """Off-peak roster learning replaces guessed slots, spreads across the day, and survives restarts."""
+    from app.ais_client import Schedule
+    from app.config import Account, Application, Target
+
+    store_path = tmp_path / "store.json"
+    store1 = Store(path=store_path)
+    target = Target(consulates=[VAN], earliest=date(2026, 9, 1),
+                    latest=date(2027, 5, 31), exclusions=[], prefer_earliest=True)
+    acc = Account(name="A", email="a@e.com", password="p", target=target,
+                  applications=[Application(schedule_id="111", label="L", target=target)])
+    cfg = Config(accounts=[acc], telegram=TelegramConfig(), dashboard=DashboardConfig(),
+                 data_dir=tmp_path, aggressive_booking=True)
+    w = Worker(cfg, store1, TelegramNotifier(cfg.telegram, logger=lambda m: None))
+    w.log = lambda m: None
+
+    c1 = AisClient(
+        "a@e.com", "p",
+        known_times=store1.known_times(),
+        on_remember_times=store1.record_known_times,
+        facility_rosters=store1.facility_rosters(),
+        on_remember_roster=store1.record_facility_roster,
+    )
+    times_calls = []
+
+    def fake_times(sid, fid, day):
+        times_calls.append((sid, fid, day))
+        return ["08:00", "08:30", "09:00", "09:30", "10:00", "10:30", "13:00", "13:30"]
+
+    c1.get_available_times = fake_times
+    sched = Schedule(id="111", action_label="Reschedule Appointment", continue_url="/x")
+
+    # During an urgent sniper burst, do NOT probe out-of-window dates.
+    from app.strategies import SweepPlan
+    w._active_sweep_plan = SweepPlan(sleep_seconds=1.0, urgent_poll=True)
+    w._maybe_learn_facility_roster(acc, c1, "111", VAN, date(2028, 1, 26))
+    assert times_calls == []
+
+    # Off-peak: probes once, learns spread roster (including afternoon 13:00/13:30), skips repeat.
+    w._active_sweep_plan = SweepPlan(sleep_seconds=60.0, urgent_poll=False)
+    w._maybe_learn_facility_roster(acc, c1, "111", VAN, date(2028, 1, 26))
+    w._maybe_learn_facility_roster(acc, c1, "111", VAN, date(2028, 1, 26))
+    assert times_calls == [("111", VAN, date(2028, 1, 26))]
+    assert store1.save() is True
+
+    # Real-drop remembered time stays ahead of the learned roster after container restart.
+    c1.remember_times("111", VAN, ["10:15"])
+    assert store1.save() is True
+
+    store2 = Store(path=store_path)
+    assert store2.load() is True
+    c2 = AisClient(
+        "a@e.com", "p",
+        known_times=store2.known_times(),
+        facility_rosters=store2.facility_rosters(),
+    )
+    candidates = c2._aggressive_candidates(_warm(), VAN)
+    assert candidates[0] == "10:15"
+    assert "13:00" in candidates and "13:30" in candidates
+    # Non-existent guessed times (like 07:45) are dropped once the real roster is learned.
+    assert "07:45" not in candidates
 
 
 # ---------------------------------------------------------------------------

@@ -77,12 +77,12 @@ class VancouverFiveMinuteSniper:
       (when watching Vancouver exclusively) while waking ``prewarm_lead_seconds``
       before the 17:00 sniper window opens.
     * **Active hours (17:00..01:59 local):**
-      - Wake ``prewarm_lead_seconds`` before the burst starts (``:X4:42``) to
+      - Wake ``prewarm_lead_seconds`` before the burst starts (``:X4:44.5``) to
         verify the session and ensure booking forms are freshly prewarmed, then
         sleep to ``burst_lead_seconds`` *before* the 5-minute boundary
-        (``:X4:57.000``).
-      - Across ``:X4:57`` .. ``:X5:10`` (straddling the 5-minute boundary),
-        relax TPS (``urgent_poll=True``), race ``direct`` and ``gateway``
+        (``:X4:59.500``).
+      - Across ``:X4:59.5`` .. ``:X5:10`` (straddling the 5-minute boundary),
+        relax TPS (``urgent_poll=True``), race all configured routes
         immediately (``days_hedge_delay=0.0``), and poll every
         ``burst_interval_seconds`` (1.0s).
       - Between 5-minute marks, poll lightly every ``off_mark_interval_seconds``
@@ -95,7 +95,7 @@ class VancouverFiveMinuteSniper:
     active_start_hour: int = 17
     active_end_hour: int = 2
     cadence_seconds: int = 300
-    burst_lead_seconds: float = 3.0
+    burst_lead_seconds: float = 0.5
     burst_window_seconds: float = 10.0
     burst_interval_seconds: float = 1.0
     prewarm_lead_seconds: float = 15.0

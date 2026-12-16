@@ -280,6 +280,7 @@ class Store:
         self.log: List[str] = []
         self.restored_from: Optional[str] = None
         self._known_times: Dict[int, List[str]] = {}
+        self._facility_rosters: Dict[int, List[str]] = {}
 
     # -- registration ----------------------------------------------------
 
@@ -396,6 +397,19 @@ class Store:
             self._known_times[int(facility_id)] = merged
             return list(merged)
 
+    def facility_rosters(self) -> Dict[int, List[str]]:
+        with self._lock:
+            return {fid: list(times) for fid, times in self._facility_rosters.items() if times}
+
+    def record_facility_roster(self, facility_id: int, times: List[str]) -> List[str]:
+        cleaned = [str(t).strip() for t in times if isinstance(t, str) and t.strip()]
+        if not cleaned:
+            return []
+        with self._lock:
+            roster = list(dict.fromkeys(cleaned))[:40]
+            self._facility_rosters[int(facility_id)] = roster
+            return list(roster)
+
     def booked_schedule_ids(self) -> List[str]:
         with self._lock:
             return [
@@ -446,6 +460,12 @@ class Store:
                 payload["known_times"] = {
                     str(fid): list(times)
                     for fid, times in sorted(self._known_times.items())
+                    if times
+                }
+            if self._facility_rosters:
+                payload["facility_rosters"] = {
+                    str(fid): list(times)
+                    for fid, times in sorted(self._facility_rosters.items())
                     if times
                 }
         try:
@@ -506,5 +526,16 @@ class Store:
                         cleaned = [str(t).strip() for t in raw_list if isinstance(t, str) and t.strip()]
                         if cleaned:
                             self._known_times[fid] = list(dict.fromkeys(cleaned))[:20]
+            restored_rosters = raw.get("facility_rosters") or {}
+            if isinstance(restored_rosters, dict):
+                for raw_fid, raw_list in restored_rosters.items():
+                    try:
+                        fid = int(raw_fid)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(raw_list, list):
+                        cleaned = [str(t).strip() for t in raw_list if isinstance(t, str) and t.strip()]
+                        if cleaned:
+                            self._facility_rosters[fid] = list(dict.fromkeys(cleaned))[:40]
             self.restored_from = raw.get("generated_at")
-        return bool(self._accounts or self._known_times)
+        return bool(self._accounts or self._known_times or self._facility_rosters)

@@ -30,7 +30,8 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 from . import httpclient as http
-from .ais_client import (AisClient, AisError, CalendarDays, LoginFailed, Schedule,
+from .ais_client import (AisClient, AisError, CalendarDays, LoginFailed,
+                         SESSION_PROACTIVE_RENEW_SECONDS, Schedule,
                          SessionExpired, Slot, TransientNetworkError,
                          days_hedge_delay, parse_site_date)
 from .capsolver import CapSolver, CapSolverError
@@ -44,6 +45,11 @@ from .planner import CalendarPlanner, Poll, Poller, PollResult, Subscription
 from .store import ConsulateStatus, Store
 from .strategies import (ConsulateStrategy, SweepPlan, describe_strategies,
                          plan_next_sweep, resolve_strategies)
+
+# Off-peak facility roster learning cadence (one non-urgent times.json call on
+# an out-of-window date teaches aggressive booking the consulate's real slots).
+ROSTER_LEARN_INTERVAL = 24 * 3600.0
+ROSTER_LEARN_RETRY_INTERVAL = 600.0
 
 # (account, client, actionable (Application, Schedule) pairs) for one sweep.
 Prepared = Tuple[Account, AisClient, List[Tuple[Application, Schedule]]]
@@ -128,6 +134,8 @@ class Worker:
         self._done_streak: int = 0
         # Execution hints from the plugged-in consulate strategy for the current sweep.
         self._active_sweep_plan: Optional[SweepPlan] = None
+        # facility_id -> monotonic timestamp when next off-peak roster probe is allowed.
+        self._roster_next_learn: Dict[int, float] = {}
         self._log_lock = threading.Lock()
 
     # -- logging ---------------------------------------------------------
@@ -343,6 +351,22 @@ class Worker:
 
             if plan.force_prewarm:
                 self._prewarm_all_accounts(max_age=min(60.0, self._prewarm_refresh_ttl()))
+            else:
+                initial_sleep = (
+                    max(0.0, (plan.target_utc - datetime.now(timezone.utc)).total_seconds())
+                    if plan.target_utc is not None
+                    else plan.sleep_seconds
+                )
+                safe_to_renew = (
+                    not plan.strategy
+                    or (
+                        not plan.urgent_poll
+                        and plan.phase not in ("5m-burst", "align-5m")
+                        and initial_sleep >= 25.0
+                    )
+                )
+                if safe_to_renew:
+                    self._renew_aging_sessions()
             sleep_seconds = (
                 max(0.0, (plan.target_utc - datetime.now(timezone.utc)).total_seconds())
                 if plan.target_utc is not None
@@ -455,6 +479,39 @@ class Worker:
             if client is not None:
                 self._prewarm_bookings(client, account, ttl_override=max_age)
 
+    def _renew_aging_sessions(self) -> None:
+        """Proactively re-authenticate sessions nearing AIS's ~60-minute lifetime.
+
+        AIS drops sessions ~60 minutes after sign-in regardless of activity.
+        Renewing at ~52 minutes during an off-mark gap avoids losing 2+ minutes
+        (and missing a 5-minute release boundary) to a mid-burst 302/401.
+        """
+        for account in self.config.accounts:
+            if self._stop.is_set():
+                return
+            client = self._clients.get(account.name)
+            if client is None:
+                continue
+            age_fn = getattr(client, "session_age", None)
+            if not callable(age_fn):
+                continue
+            age = age_fn()
+            if age is None or age < SESSION_PROACTIVE_RENEW_SECONDS:
+                continue
+            self.log(
+                f"[{account.name}] proactively renewing AIS session "
+                f"(age {int(age // 60)}m{int(age % 60):02d}s) before ~60m expiry"
+            )
+            try:
+                client.login()
+                client.save_cookies(self._session_path(account.name))
+                self._session_resumed[account.name] = False
+                self.store.mark_login(account.name)
+                if not account.canary:
+                    self._prewarm_bookings(client, account, ttl_override=0.0)
+            except Exception as exc:  # noqa: BLE001 - never crash the main loop
+                self.log(f"[{account.name}] proactive session renewal failed (ignored): {exc}")
+
     def _prewarm_bookings(
         self, client: AisClient, account: Account,
         *, ttl_override: Optional[float] = None,
@@ -482,6 +539,54 @@ class Worker:
                 )
             except Exception as exc:  # noqa: BLE001 - never critical
                 self.log(f"[{account.name}] prewarm skipped: {exc}")
+
+    def _maybe_learn_facility_roster(
+        self,
+        account: Account,
+        client: AisClient,
+        schedule_id: str,
+        facility_id: int,
+        sample_day: date,
+    ) -> None:
+        """Learn a consulate's real time-slot roster from a lingering off-peak day.
+
+        Out-of-window dates often stay open for minutes off-mark (~0.4s RTT).
+        One regular times.json probe per day per facility teaches aggressive
+        booking the post's true operating slots (and persists them in
+        ``store.json``) without spending quota during sniper bursts.
+        """
+        if not (self.config.aggressive_booking or self.config.speculative_booking):
+            return
+        if self._active_sweep_plan is not None and self._active_sweep_plan.urgent_poll:
+            return
+        remember_roster = getattr(client, "remember_roster", None)
+        if not callable(remember_roster):
+            return
+        now = time.monotonic()
+        if now < self._roster_next_learn.get(facility_id, 0.0):
+            return
+        try:
+            times = client.get_available_times(schedule_id, facility_id, sample_day)
+        except SessionExpired:
+            raise
+        except (AisError, http.RequestException) as exc:
+            self._roster_next_learn[facility_id] = now + ROSTER_LEARN_RETRY_INTERVAL
+            self.log(
+                f"[{account.name}] off-peak roster probe failed for "
+                f"{consulate_name(facility_id)} @ {sample_day} (ignored): {exc}"
+            )
+            return
+        if not times:
+            self._roster_next_learn[facility_id] = now + ROSTER_LEARN_RETRY_INTERVAL
+            return
+        learned = remember_roster(schedule_id, facility_id, times)
+        self._roster_next_learn[facility_id] = now + ROSTER_LEARN_INTERVAL
+        ordered = sorted(learned)
+        self.log(
+            f"[{account.name}] learned {len(ordered)} time slot(s) for "
+            f"{consulate_name(facility_id)} from off-peak day {sample_day}: "
+            f"{ordered[0]}..{ordered[-1]}"
+        )
 
     def _emit_metrics(self) -> None:
         """Push one batch of gauges after each sweep.
@@ -1161,6 +1266,8 @@ class Worker:
             booking_prewarm_ttl=self.config.booking_prewarm_ttl,
             known_times=self.store.known_times(),
             on_remember_times=self.store.record_known_times,
+            facility_rosters=self.store.facility_rosters(),
+            on_remember_roster=self.store.record_facility_roster,
         )
         session_path = self._session_path(account.name)
         resumed = False
@@ -1168,7 +1275,13 @@ class Worker:
             self.network.apply(client.session)
         if client.load_cookies(session_path):
             resumed = client.resume_session()
-            if not resumed:
+            if resumed:
+                try:
+                    file_age = max(0.0, time.time() - session_path.stat().st_mtime)
+                    client.signed_in_at = time.monotonic() - file_age
+                except OSError:
+                    pass
+            else:
                 self.log(f"[{account.name}] saved session is no longer valid, signing in")
         else:
             self.log(f"[{account.name}] no saved session found, signing in")
@@ -1690,6 +1803,10 @@ class Worker:
                         else " | outside target window"
                     )
                 self.log(f"    {consulate_name(facility_id):<12} {detail}")
+                if not acceptable and days:
+                    self._maybe_learn_facility_roster(
+                        account, client, app.schedule_id, facility_id, days[0],
+                    )
 
             self.store.update_consulate(account.name, app.schedule_id, status)
             if i < len(target.consulates) - 1:

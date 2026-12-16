@@ -85,18 +85,18 @@ def test_vancouver_sniper_does_not_starve_other_consulates_during_quiet_hours():
 
 def test_vancouver_sniper_wakes_and_aligns_right_before_active_window_opens():
     sniper = VancouverFiveMinuteSniper()
-    # 16:59:42 local -> 15s before 16:59:57 burst start (3s before 17:00:00).
-    now = van_utc(2026, 12, 9, 16, 59, 42)
+    # 16:59:44.5 local -> 15s before 16:59:59.5 burst start (0.5s before 17:00:00).
+    now = van_utc(2026, 12, 9, 16, 59, 44, 500_000)
     plan = sniper.plan_next(now, base_interval=10, exclusive=True)
     assert plan.phase == "align-5m"
     assert plan.sleep_seconds == pytest.approx(15.0)
-    assert plan.target_utc == van_utc(2026, 12, 9, 16, 59, 57)
+    assert plan.target_utc == van_utc(2026, 12, 9, 16, 59, 59, 500_000)
     assert plan.force_prewarm is True
     assert plan.days_hedge_delay == 0.0
     assert plan.urgent_poll is True
 
-    # 16:59:58 local -> already inside pre-boundary burst window.
-    plan_pre = sniper.plan_next(van_utc(2026, 12, 9, 16, 59, 58), base_interval=10, exclusive=True)
+    # 16:59:59.6 local -> already inside pre-boundary burst window.
+    plan_pre = sniper.plan_next(van_utc(2026, 12, 9, 16, 59, 59, 600_000), base_interval=10, exclusive=True)
     assert plan_pre.phase == "5m-burst"
     assert plan_pre.sleep_seconds == pytest.approx(1.0)
     assert plan_pre.urgent_poll is True
@@ -104,12 +104,12 @@ def test_vancouver_sniper_wakes_and_aligns_right_before_active_window_opens():
 
 def test_vancouver_sniper_aligns_pre_mark_burst_start_with_prewarm_and_instant_race():
     sniper = VancouverFiveMinuteSniper()
-    # 20:44:42 local -> 15s before 20:44:57 burst start (3s before 20:45:00).
-    now = van_utc(2026, 12, 9, 20, 44, 42)
+    # 20:44:44.5 local -> 15s before 20:44:59.5 burst start (0.5s before 20:45:00).
+    now = van_utc(2026, 12, 9, 20, 44, 44, 500_000)
     plan = sniper.plan_next(now, base_interval=10, exclusive=True)
     assert plan.phase == "align-5m"
     assert plan.sleep_seconds == pytest.approx(15.0)
-    assert plan.target_utc == van_utc(2026, 12, 9, 20, 44, 57)
+    assert plan.target_utc == van_utc(2026, 12, 9, 20, 44, 59, 500_000)
     assert plan.force_prewarm is True
     assert plan.days_hedge_delay == 0.0
     assert plan.urgent_poll is True
@@ -117,8 +117,8 @@ def test_vancouver_sniper_aligns_pre_mark_burst_start_with_prewarm_and_instant_r
 
 def test_vancouver_sniper_bursts_every_second_straddling_5m_mark_with_relaxed_tps():
     sniper = VancouverFiveMinuteSniper()
-    # 20:44:57.0 -> 3s BEFORE 20:45:00, already bursting at 1.0s with relaxed TPS.
-    plan_before = sniper.plan_next(van_utc(2026, 12, 9, 20, 44, 57), base_interval=10, exclusive=True)
+    # 20:44:59.5 -> 0.5s BEFORE 20:45:00, already bursting at 1.0s with relaxed TPS.
+    plan_before = sniper.plan_next(van_utc(2026, 12, 9, 20, 44, 59, 500_000), base_interval=10, exclusive=True)
     assert plan_before.phase == "5m-burst"
     assert plan_before.sleep_seconds == pytest.approx(1.0)
     assert plan_before.days_hedge_delay == 0.0
@@ -144,10 +144,10 @@ def test_vancouver_sniper_bursts_every_second_straddling_5m_mark_with_relaxed_tp
 
 def test_vancouver_sniper_lands_cleanly_on_prewarm_checkpoint_between_marks():
     sniper = VancouverFiveMinuteSniper()
-    # 20:44:10 -> 32s until 20:44:42 prewarm checkpoint (< 60s off-mark step).
+    # 20:44:10 -> 34.5s until 20:44:44.5 prewarm checkpoint (< 60s off-mark step).
     plan = sniper.plan_next(van_utc(2026, 12, 9, 20, 44, 10), base_interval=10, exclusive=True)
     assert plan.phase == "wait-prewarm"
-    assert plan.sleep_seconds == pytest.approx(32.0)
+    assert plan.sleep_seconds == pytest.approx(34.5)
     assert plan.force_prewarm is False
 
 
@@ -385,3 +385,164 @@ def test_days_json_logs_http_attempt_trace_only_when_slow_or_failed(monkeypatch)
     assert c.get_available_days("111", VAN) is None
     assert any("route=direct HTTP attempt 1/1:" in line for line in logs)
     assert any("route=direct HTTP summary:" in line for line in logs)
+
+
+def test_zero_hedge_delay_forwards_late_nonempty_hit_from_previous_sweep(monkeypatch):
+    """A previous burst's trailing route returning a non-empty date wakes the active sweep."""
+    logs = []
+    sweep2_waiting = Event()
+    release_sweep2_direct = Event()
+    release_sweep1_gw = Event()
+    direct_calls = 0
+
+    c = AisClient("a@example.com", "p", logger=logs.append)
+    gateway = c.session.poll_gateway = http.Gateway("https://gateway.invalid", "key")
+
+    class Resp:
+        def __init__(self, payload, etag):
+            self.status_code = 200
+            self._payload = payload
+            self.headers = {"ETag": etag}
+
+        def json(self):
+            return self._payload
+
+    def fake_get(url, headers, timeout, allow_redirects, **kwargs):
+        nonlocal direct_calls
+        if kwargs.get("gateway") is gateway:
+            assert release_sweep1_gw.wait(timeout=3)
+            return Resp([{"date": "2027-01-05"}], 'W/"gw-hit"')
+        direct_calls += 1
+        if direct_calls == 1:
+            return Resp([], 'W/"empty"')
+        sweep2_waiting.set()
+        release_sweep1_gw.set()
+        assert release_sweep2_direct.wait(timeout=3)
+        return Resp([], 'W/"empty"')
+
+    monkeypatch.setattr(c.session, "get", fake_get)
+    try:
+        with http.urgent(), days_hedge_delay(0.0):
+            # Sweep 1 returns empty via direct while gateway stays in flight.
+            days1, _ = c.get_available_days_meta("111", VAN)
+            assert days1 == []
+            # Sweep 2 starts while Sweep 1's gateway is still in flight; Sweep 1's
+            # late HTTP 200 hit must be forwarded straight to Sweep 2.
+            days2, etag2 = c.get_available_days_meta("111", VAN)
+        assert sweep2_waiting.is_set()
+        assert [d.isoformat() for d in days2] == ["2027-01-05"]
+        assert etag2 == 'W/"gw-hit"'
+        assert any("forwarding late hit (1 date(s)) to active sweep" in line for line in logs)
+    finally:
+        release_sweep1_gw.set()
+        release_sweep2_direct.set()
+
+
+def test_zero_hedge_delay_fires_second_hedge_wave_with_40s_timeout(monkeypatch):
+    """When wave 1 and hedge wave 1 both stall, a second hedge wave fires with 40s timeout."""
+    from app import ais_client
+
+    logs = []
+    timeouts = []
+    release_earlier = Event()
+    c = AisClient("a@example.com", "p", logger=logs.append)
+    c._days_burst_hedge_interval = 0.05
+
+    class Resp:
+        def __init__(self, payload, etag):
+            self.status_code = 200
+            self._payload = payload
+            self.headers = {"ETag": etag}
+
+        def json(self):
+            return self._payload
+
+    calls = 0
+
+    def fake_session_get(self, url, headers, timeout, allow_redirects, **kwargs):
+        nonlocal calls
+        calls += 1
+        timeouts.append(timeout)
+        if calls < 3:
+            assert release_earlier.wait(timeout=3)
+            return Resp([{"date": "2027-07-29"}], 'W/"early"')
+        return Resp([{"date": "2027-01-05"}], 'W/"wave3"')
+
+    monkeypatch.setattr(http.Session, "get", fake_session_get)
+    try:
+        with http.urgent(), days_hedge_delay(0.0):
+            days, etag = c.get_available_days_meta("111", VAN)
+        assert [d.isoformat() for d in days] == ["2027-01-05"]
+        assert etag == 'W/"wave3"'
+        assert timeouts == [ais_client.DAYS_BURST_ATTEMPT_TIMEOUT] * 3
+        assert ais_client.DAYS_BURST_ATTEMPT_TIMEOUT == 40.0
+        assert any("route=direct(hedge-2) HTTP 200" in line for line in logs)
+    finally:
+        release_earlier.set()
+
+
+def test_days_json_302_to_sign_in_raises_session_expired(monkeypatch):
+    from app.ais_client import SessionExpired
+
+    c = AisClient("a@example.com", "p")
+
+    class RedirectResp:
+        def __init__(self, location):
+            self.status_code = 302
+            self.headers = {"Location": location}
+
+    # Redirect to sign_in immediately raises SessionExpired instead of waiting for 401.
+    monkeypatch.setattr(
+        c.session, "get",
+        lambda *a, **kw: RedirectResp("https://ais.usvisa-info.com/en-ca/niv/users/sign_in"),
+    )
+    with pytest.raises(SessionExpired):
+        c.get_available_days("111", VAN)
+
+    # Unrelated 302 stays a soft failure (None).
+    monkeypatch.setattr(
+        c.session, "get",
+        lambda *a, **kw: RedirectResp("https://ais.usvisa-info.com/en-ca/niv/maintenance"),
+    )
+    assert c.get_available_days("111", VAN) is None
+
+
+def test_worker_proactively_renews_aging_session_and_prewarms(tmp_path):
+    from app.ais_client import SESSION_PROACTIVE_RENEW_SECONDS, Schedule
+    from app.config import Application
+
+    w = _worker(tmp_path, [VAN], booking_prewarm_ttl=300)
+    account = w.config.accounts[0]
+    account.applications = [Application(schedule_id="111", label="Test", target=account.target)]
+
+    events = []
+
+    class FakeClient:
+        def __init__(self, age):
+            self._age = age
+
+        def session_age(self):
+            return self._age
+
+        def login(self):
+            events.append("login")
+            self._age = 0.0
+
+        def save_cookies(self, path):
+            events.append("save_cookies")
+
+        def prewarm_booking(self, schedule_id, ttl=120.0):
+            events.append(("prewarm", schedule_id, ttl))
+
+    sched = Schedule(id="111", action_label="Reschedule Appointment", continue_url="/x")
+    w._discovery_cache[account.name] = (0.0, [(account.applications[0], sched)])
+
+    # Fresh session (30m) is untouched.
+    w._clients[account.name] = FakeClient(30 * 60)
+    w._renew_aging_sessions()
+    assert events == []
+
+    # Aging session (>= 52m) proactively re-signs in, saves cookies, and refreshes prewarm.
+    w._clients[account.name] = FakeClient(SESSION_PROACTIVE_RENEW_SECONDS + 5)
+    w._renew_aging_sessions()
+    assert events == ["login", "save_cookies", ("prewarm", "111", 0.0)]
