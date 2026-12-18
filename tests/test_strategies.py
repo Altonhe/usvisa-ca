@@ -151,6 +151,45 @@ def test_vancouver_sniper_lands_cleanly_on_prewarm_checkpoint_between_marks():
     assert plan.force_prewarm is False
 
 
+def test_vancouver_checkpoint_is_a_background_ticket_and_burst_tickets_precede_the_mark():
+    sniper = VancouverFiveMinuteSniper()
+    # The wake at the checkpoint only launches a background ticket (12-17 18:50:
+    # a blocking checkpoint sweep was held 34s and the burst never ran).
+    checkpoint = sniper.plan_next(van_utc(2026, 12, 9, 20, 44, 10), base_interval=10, exclusive=True)
+    assert checkpoint.phase == "wait-prewarm"
+    assert checkpoint.early_ticket is True
+    # The pre-mark burst spaces its three tickets 0.15s apart, all before the mark.
+    align = sniper.plan_next(van_utc(2026, 12, 9, 20, 44, 44, 500_000), base_interval=10, exclusive=True)
+    assert align.phase == "align-5m"
+    assert align.days_hedge_interval == pytest.approx(0.15)
+    assert align.early_ticket is False
+    # Later burst sweeps keep the client's default hedge spacing.
+    burst = sniper.plan_next(van_utc(2026, 12, 9, 20, 45, 0, 500_000), base_interval=10, exclusive=True)
+    assert burst.phase == "5m-burst"
+    assert burst.days_hedge_interval is None
+    off = sniper.plan_next(van_utc(2026, 12, 9, 20, 46, 0), base_interval=10, exclusive=True)
+    assert off.phase == "off-mark"
+    assert off.early_ticket is False
+    # Same for the first mark of the day, coming out of quiet hours.
+    assert sniper.plan_next(van_utc(2026, 12, 9, 16, 59, 20), base_interval=10, exclusive=True).early_ticket
+    assert not sniper.plan_next(van_utc(2026, 12, 9, 10, 15, 0), base_interval=10, exclusive=True).early_ticket
+
+
+def test_merged_plans_keep_early_ticket_and_tightest_hedge_interval():
+    class Fake:
+        def __init__(self, name, facility_id, plan):
+            self.name, self.facility_id, self._plan = name, facility_id, plan
+
+        def plan_next(self, now_utc, base_interval, *, exclusive):
+            return self._plan
+
+    a = Fake("a", 1, SweepPlan(sleep_seconds=5.0, early_ticket=True))
+    b = Fake("b", 2, SweepPlan(sleep_seconds=5.1, days_hedge_interval=0.15))
+    merged = plan_next_sweep([a, b], [1, 2], van_utc(2026, 12, 9, 20, 0), base_interval=10)
+    assert merged.early_ticket is True
+    assert merged.days_hedge_interval == pytest.approx(0.15)
+
+
 def test_worker_plugs_in_vancouver_strategy_and_exposes_it_in_dashboard(tmp_path):
     w_van = _worker(tmp_path, [VAN], poll_interval=10, consulate_strategies=True)
     assert w_van.dashboard_context()["strategies"] == ["vancouver-5m-sniper"]
@@ -481,6 +520,371 @@ def test_zero_hedge_delay_fires_second_hedge_wave_with_40s_timeout(monkeypatch):
         release_earlier.set()
 
 
+class _DaysResp:
+    def __init__(self, payload, etag):
+        self.status_code = 200
+        self._payload = payload
+        self.headers = {"ETag": etag}
+
+    def json(self):
+        return self._payload
+
+
+def test_checkpoint_ticket_never_blocks_and_hands_its_answer_to_the_burst(monkeypatch):
+    """12-17 18:50: a request sent at T-16 was held until T+18 and carried the drop.
+
+    launch_days_ticket returns at once; the burst that is running when the
+    site finally answers waits for that ticket and takes its answer.
+    """
+    import threading
+
+    from datetime import date
+
+    logs = []
+    burst_waiting = Event()
+    release_early = Event()
+    release_burst = Event()
+    c = AisClient("a@example.com", "p", logger=logs.append)
+    c._days_burst_hedge_interval = 0.0  # no hedges: the only fresh session is the ticket
+    c._note_days_answer("111", VAN, "direct", [date(2027, 11, 3)])  # pre-release calendar
+
+    def fake_session_get(self, url, headers, timeout, allow_redirects, **kwargs):
+        if self is c.session:  # the burst's own direct ticket, held by the "site"
+            burst_waiting.set()
+            assert release_burst.wait(timeout=5)
+            return _DaysResp([], 'W/"burst"')
+        assert release_early.wait(timeout=5)
+        return _DaysResp([{"date": "2027-01-05"}], 'W/"early"')
+
+    monkeypatch.setattr(http.Session, "get", fake_session_get)
+    try:
+        assert c.launch_days_ticket("111", VAN) is True  # returns immediately
+
+        def site_answers_ticket():
+            assert burst_waiting.wait(timeout=5)
+            release_early.set()
+
+        threading.Thread(target=site_answers_ticket, daemon=True).start()
+        with http.urgent(), days_hedge_delay(0.0):
+            days, etag = c.get_available_days_meta("111", VAN)
+        assert [d.isoformat() for d in days] == ["2027-01-05"]
+        assert etag == 'W/"early"'
+        assert any("checkpoint ticket still held by the server" in line for line in logs)
+        assert any("handed to the running burst" in line for line in logs)
+    finally:
+        release_early.set()
+        release_burst.set()
+
+
+def test_checkpoint_ticket_is_single_flight_and_dropped_without_a_burst(monkeypatch):
+    import time
+
+    release = Event()
+    c = AisClient("a@example.com", "p", logger=lambda m: None)
+
+    def fake_session_get(self, url, headers, timeout, allow_redirects, **kwargs):
+        assert release.wait(timeout=5)
+        return _DaysResp([{"date": "2027-08-12"}], 'W/"x"')
+
+    monkeypatch.setattr(http.Session, "get", fake_session_get)
+    try:
+        assert c.launch_days_ticket("111", VAN) is True
+        assert c.launch_days_ticket("111", VAN) is False  # one in flight at a time
+        release.set()
+        deadline = time.monotonic() + 5
+        while (c._days_early_pending or c._days_early_lock.locked()) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert c._days_early_pending == {}
+        assert c.launch_days_ticket("111", VAN) is True
+    finally:
+        release.set()
+
+
+def test_burst_hedge_interval_override_fires_hedges_before_the_mark(monkeypatch):
+    from app.ais_client import days_burst_hedge_interval
+
+    logs = []
+    release_wave1 = Event()
+    c = AisClient("a@example.com", "p", logger=logs.append)
+    assert c._days_burst_hedge_interval == 3.0  # client default stays post-mark
+
+    def fake_session_get(self, url, headers, timeout, allow_redirects, **kwargs):
+        if self is c.session:
+            assert release_wave1.wait(timeout=5)
+            return _DaysResp([{"date": "2027-07-29"}], 'W/"w1"')
+        return _DaysResp([{"date": "2026-12-18"}], 'W/"w2"')
+
+    monkeypatch.setattr(http.Session, "get", fake_session_get)
+    try:
+        started = __import__("time").monotonic()
+        with http.urgent(), days_hedge_delay(0.0), days_burst_hedge_interval(0.05):
+            days, _ = c.get_available_days_meta("111", VAN)
+        assert [d.isoformat() for d in days] == ["2026-12-18"]
+        assert __import__("time").monotonic() - started < 2.0
+        assert any("hedging fresh direct" in line for line in logs)
+    finally:
+        release_wave1.set()
+
+
+def test_pre_release_answer_does_not_end_the_burst_while_a_ticket_can_bring_the_drop(monkeypatch):
+    """In a jam, an answer that only repeats dates already seen is the old calendar.
+
+    The burst keeps waiting (no later burst sweep would run to catch the
+    others); the hedge that comes back later with the new date is returned.
+    """
+    from datetime import date
+
+    from app.ais_client import days_burst_hedge_interval
+
+    hedge_started = Event()
+    burst_kept_waiting = Event()
+    logs = []
+
+    def log(line):
+        logs.append(line)
+        if "no date the last answer lacked" in line:
+            burst_kept_waiting.set()
+
+    c = AisClient("a@example.com", "p", logger=log)
+    c._days_burst_jam_seconds = 0.0  # every answer counts as jammed (real: >= 3s)
+    c._note_days_answer("111", VAN, "direct", [date(2027, 11, 3)])
+
+    def fake_session_get(self, url, headers, timeout, allow_redirects, **kwargs):
+        if self is c.session:  # direct ticket: answers first, pre-release
+            assert hedge_started.wait(timeout=5)
+            return _DaysResp([{"date": "2027-11-03"}], 'W/"pre"')
+        hedge_started.set()
+        assert burst_kept_waiting.wait(timeout=5)
+        return _DaysResp([{"date": "2027-01-05"}, {"date": "2027-11-03"}], 'W/"drop"')
+
+    monkeypatch.setattr(http.Session, "get", fake_session_get)
+    try:
+        with http.urgent(), days_hedge_delay(0.0), days_burst_hedge_interval(0.01):
+            days, etag = c.get_available_days_meta("111", VAN)
+        assert [d.isoformat() for d in days] == ["2027-01-05", "2027-11-03"]
+        assert etag == 'W/"drop"'
+        assert c._days_seen[("111", VAN)] == frozenset({date(2027, 1, 5), date(2027, 11, 3)})
+    finally:
+        hedge_started.set()
+        burst_kept_waiting.set()
+
+
+def test_burst_returns_the_latest_pre_release_answer_once_every_ticket_is_back(monkeypatch):
+    from datetime import date
+
+    from app.ais_client import days_burst_hedge_interval
+
+    hedge_on_wire = Event()
+    first_back = Event()
+
+    def log(line):
+        if "no date the last answer lacked" in line:
+            first_back.set()
+
+    c = AisClient("a@example.com", "p", logger=log)
+    c._days_burst_hedge_waves = 1
+    c._days_burst_jam_seconds = 0.0
+    c._note_days_answer("111", VAN, "direct", [date(2027, 11, 3)])
+    pre_release = [{"date": "2027-11-03"}]
+
+    def fake_session_get(self, url, headers, timeout, allow_redirects, **kwargs):
+        if self is c.session:  # answers first, once the hedge is on the wire
+            assert hedge_on_wire.wait(timeout=5)
+            return _DaysResp(pre_release, 'W/"direct"')
+        hedge_on_wire.set()
+        assert first_back.wait(timeout=5)
+        return _DaysResp(pre_release, 'W/"hedge"')
+
+    monkeypatch.setattr(http.Session, "get", fake_session_get)
+    try:
+        with http.urgent(), days_hedge_delay(0.0), days_burst_hedge_interval(0.01):
+            days, etag = c.get_available_days_meta("111", VAN)
+        assert [d.isoformat() for d in days] == ["2027-11-03"]
+        assert etag == 'W/"hedge"'  # the latest view, returned when nothing is left
+    finally:
+        hedge_on_wire.set()
+        first_back.set()
+
+
+def test_fast_pre_release_answer_still_ends_the_burst_at_once(monkeypatch):
+    """No jam: return right away so the next 1s burst sweep sends a fresh ticket.
+
+    A hung hedge must not hold the burst (and the 1s cadence) for its 40s.
+    """
+    import time
+    from datetime import date
+
+    from app.ais_client import days_burst_hedge_interval
+
+    hedge_on_wire = Event()
+    release_hedge = Event()
+    c = AisClient("a@example.com", "p", logger=lambda m: None)
+    c._days_burst_hedge_waves = 1
+    assert c._days_burst_jam_seconds == 3.0
+    c._note_days_answer("111", VAN, "direct", [date(2027, 11, 3)])
+
+    def fake_session_get(self, url, headers, timeout, allow_redirects, **kwargs):
+        if self is c.session:
+            assert hedge_on_wire.wait(timeout=5)
+            return _DaysResp([{"date": "2027-11-03"}], 'W/"direct"')
+        hedge_on_wire.set()
+        assert release_hedge.wait(timeout=5)  # hung until the test ends
+        return _DaysResp([{"date": "2027-11-03"}], 'W/"hedge"')
+
+    monkeypatch.setattr(http.Session, "get", fake_session_get)
+    try:
+        started = time.monotonic()
+        with http.urgent(), days_hedge_delay(0.0), days_burst_hedge_interval(0.01):
+            days, etag = c.get_available_days_meta("111", VAN)
+        assert etag == 'W/"direct"'
+        assert time.monotonic() - started < 2.0
+    finally:
+        release_hedge.set()
+
+
+def test_pre_release_checkpoint_answer_does_not_end_the_burst(monkeypatch):
+    from datetime import date
+
+    logs = []
+    burst_waiting = Event()
+    release_early = Event()
+    checkpoint_seen = Event()
+
+    def log(line):
+        logs.append(line)
+        if "no date the last answer lacked" in line:
+            checkpoint_seen.set()
+
+    c = AisClient("a@example.com", "p", logger=log)
+    c._days_burst_hedge_interval = 0.0
+    c._days_burst_jam_seconds = 0.0  # real: the ticket was out ~16s+ by now
+    c._note_days_answer("111", VAN, "direct", [date(2027, 11, 3)])
+
+    def fake_session_get(self, url, headers, timeout, allow_redirects, **kwargs):
+        if self is c.session:  # burst ticket: carries the drop, answers last
+            burst_waiting.set()
+            assert checkpoint_seen.wait(timeout=5)
+            return _DaysResp([{"date": "2027-01-05"}, {"date": "2027-11-03"}], 'W/"burst"')
+        assert release_early.wait(timeout=5)  # checkpoint ticket: pre-release
+        return _DaysResp([{"date": "2027-11-03"}], 'W/"early"')
+
+    monkeypatch.setattr(http.Session, "get", fake_session_get)
+    try:
+        assert c.launch_days_ticket("111", VAN) is True
+        import threading
+
+        def site_answers_ticket():
+            assert burst_waiting.wait(timeout=5)
+            release_early.set()
+
+        threading.Thread(target=site_answers_ticket, daemon=True).start()
+        with http.urgent(), days_hedge_delay(0.0):
+            days, etag = c.get_available_days_meta("111", VAN)
+        assert [d.isoformat() for d in days] == ["2027-01-05", "2027-11-03"]
+        assert etag == 'W/"burst"'
+    finally:
+        release_early.set()
+        checkpoint_seen.set()
+
+
+def test_checkpoint_ticket_posts_its_answer_before_it_stops_counting_as_pending(monkeypatch):
+    """No gap where a burst sees no ticket pending and an empty queue, then exits."""
+    import time
+    from queue import Queue
+
+    c = AisClient("a@example.com", "p", logger=lambda m: None)
+    key = ("111", VAN)
+    pending_at_put = []
+
+    class Probe(Queue):
+        def put(self, item, *args, **kwargs):
+            pending_at_put.append(c._days_early_pending.get(key, 0))
+            super().put(item, *args, **kwargs)
+
+    probe = Probe()
+    c._days_live_queues[key] = probe
+    monkeypatch.setattr(
+        http.Session, "get",
+        lambda self, *a, **kw: _DaysResp([{"date": "2027-01-05"}], 'W/"early"'),
+    )
+    assert c.launch_days_ticket("111", VAN) is True
+    deadline = time.monotonic() + 5
+    while (c._days_early_pending or c._days_early_lock.locked()) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert pending_at_put == [1]
+    assert probe.get_nowait()[:2] == ("direct(early)", [__import__("datetime").date(2027, 1, 5)])
+
+
+def test_burst_with_every_route_busy_waits_for_forwarded_answers_not_a_blocking_read(monkeypatch):
+    """A burst that starts while the last one's tickets still hold every route.
+
+    Before, it sent a blocking request on the caller's thread, and the earlier
+    tickets' answers -- forwarded to its queue -- were never read.
+    """
+    import threading
+
+    from app.ais_client import days_burst_hedge_interval
+
+    caller = threading.get_ident()
+    logs = []
+    early_release = Event()
+    first_burst_release = Event()
+    first_burst_on_wire = Event()
+    second_waiting = Event()
+    on_wire = []
+    on_wire_lock = threading.Lock()
+
+    def log(line):
+        logs.append(line)
+        if "every route still has a ticket in flight" in line:
+            second_waiting.set()
+
+    c = AisClient("a@example.com", "p", logger=log)
+
+    def fake_session_get(self, url, headers, timeout, allow_redirects, **kwargs):
+        assert threading.get_ident() != caller, "blocking days.json read on the caller's thread"
+        if threading.current_thread().name == "days-early":
+            assert early_release.wait(timeout=5)
+            return _DaysResp([{"date": "2027-01-05"}], 'W/"early"')
+        with on_wire_lock:
+            on_wire.append(1)
+            if len(on_wire) == 3:
+                first_burst_on_wire.set()
+        assert first_burst_release.wait(timeout=5)
+        return _DaysResp([{"date": "2027-01-05"}, {"date": "2027-02-01"}], 'W/"late"')
+
+    monkeypatch.setattr(http.Session, "get", fake_session_get)
+    first = {}
+
+    def first_burst():
+        with http.urgent(), days_hedge_delay(0.0), days_burst_hedge_interval(0.01):
+            first["result"] = c.get_available_days_meta("111", VAN)
+
+    def release_when_second_waits():
+        assert second_waiting.wait(timeout=5)
+        first_burst_release.set()
+
+    try:
+        assert c.launch_days_ticket("111", VAN) is True
+        runner = threading.Thread(target=first_burst, daemon=True)
+        runner.start()
+        assert first_burst_on_wire.wait(timeout=5)  # direct + 2 hedges hold every route
+        early_release.set()  # checkpoint ticket brings the drop and ends burst 1
+        runner.join(timeout=5)
+        days, etag = first["result"]
+        assert etag == 'W/"early"'
+
+        threading.Thread(target=release_when_second_waits, daemon=True).start()
+        with http.urgent(), days_hedge_delay(0.0):
+            days, etag = c.get_available_days_meta("111", VAN)
+        assert [d.isoformat() for d in days] == ["2027-01-05", "2027-02-01"]
+        assert etag == 'W/"late"'
+        assert any("forwarding late hit" in line for line in logs)
+    finally:
+        early_release.set()
+        first_burst_release.set()
+
+
 def test_days_json_302_to_sign_in_raises_session_expired(monkeypatch):
     from app.ais_client import SessionExpired
 
@@ -546,3 +950,71 @@ def test_worker_proactively_renews_aging_session_and_prewarms(tmp_path):
     w._clients[account.name] = FakeClient(SESSION_PROACTIVE_RENEW_SECONDS + 5)
     w._renew_aging_sessions()
     assert events == ["login", "save_cookies", ("prewarm", "111", 0.0)]
+
+
+def test_worker_keeps_discovery_and_vpn_probe_off_the_release_window(tmp_path):
+    """12-15: discovery ran inside four burst sweeps and delayed the race 2-41s."""
+    from app.ais_client import Schedule
+    from app.config import Application
+
+    w = _worker(tmp_path, [VAN], discovery_interval=900)
+    account = w.config.accounts[0]
+    account.applications = [Application(schedule_id="111", label="Test", target=account.target)]
+    sched = Schedule(id="111", action_label="Reschedule Appointment", continue_url="/x")
+    stale = [(account.applications[0], sched)]
+    w._discovery_cache[account.name] = (-10_000.0, stale)  # far past discovery_interval
+    discovered = []
+    w._discover_applications = lambda acc, client: discovered.append(acc.name) or stale
+
+    for plan in (SweepPlan(sleep_seconds=1.0, urgent_poll=True),
+                 SweepPlan(sleep_seconds=15.0, early_ticket=True)):
+        w._active_sweep_plan = plan
+        assert w._protected_phase() is True
+        assert w._resolve_applications(account, None, allow_stale=w._protected_phase()) == stale
+    assert discovered == []
+
+    w._active_sweep_plan = SweepPlan(sleep_seconds=60.0, phase="off-mark")
+    assert w._protected_phase() is False
+    w._resolve_applications(account, None, allow_stale=w._protected_phase())
+    assert discovered == ["A"]
+
+
+def test_worker_checkpoint_launches_background_tickets_from_last_polls(tmp_path):
+    from app.planner import Poll, Poller
+
+    w = _worker(tmp_path, [VAN])
+    launched = []
+
+    class FakeClient:
+        def launch_days_ticket(self, schedule_id, facility_id):
+            launched.append((schedule_id, facility_id))
+            return True
+
+    assert w._launch_early_tickets() is False  # nothing to replay -> regular sweep
+    w._clients["A"] = FakeClient()
+    w._last_polls = [
+        Poll(facility_id=VAN, candidates=[Poller("A", "111")], covers=("111",)),
+        Poll(facility_id=TRT, candidates=[Poller("A", "222")], covers=("222",)),
+    ]
+    assert w._launch_early_tickets() is True
+    assert launched == [("111", VAN)]  # only the strategy-covered consulate
+
+
+def test_worker_prewarm_before_burst_runs_in_background(tmp_path):
+    w = _worker(tmp_path, [VAN])
+    entered, release = Event(), Event()
+
+    def slow_prewarm(max_age):
+        entered.set()
+        assert release.wait(timeout=5)
+
+    w._prewarm_all_accounts = slow_prewarm
+    try:
+        w._prewarm_in_background(60.0)  # returns while the prewarm is still running
+        assert entered.wait(timeout=5)
+        w._prewarm_in_background(60.0)  # a second one is not stacked on top
+        assert w._prewarm_thread.is_alive()
+    finally:
+        release.set()
+    w._prewarm_thread.join(timeout=5)
+    assert not w._prewarm_thread.is_alive()

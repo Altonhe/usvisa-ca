@@ -38,7 +38,7 @@ from html import unescape
 from itertools import count
 from pathlib import Path
 from queue import Empty, Queue
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
 from urllib.parse import urlencode, urljoin, urlsplit
 
 from . import httpclient as http
@@ -66,6 +66,9 @@ AGGRESSIVE_BOOKING_TIMES = (
     "09:15", "10:45", "07:45", "08:15", "09:45",
     "11:15", "11:30",
 )
+# Upper bound on blind candidates per drop (real drops + learned roster +
+# the guesses above, deduplicated). 12-15 sent up to 31 POSTs per drop.
+AGGRESSIVE_MAX_CANDIDATES = 32
 AGGRESSIVE_MAX_IN_FLIGHT_PER_ROUTE = 2
 AGGRESSIVE_BLIND_POST_TIMEOUT = 15.0
 AGGRESSIVE_EXACT_MAX_RETRIES = 3
@@ -75,10 +78,19 @@ DAYS_GATEWAY_HEDGE_DELAY = 3.0
 DAYS_BURST_HEDGE_INTERVAL = 3.0
 DAYS_BURST_HEDGE_WAVES = 2
 DAYS_BURST_ATTEMPT_TIMEOUT = 40.0
+# A days.json answer that took this long means the site is jammed at the mark
+# (off-mark median 0.41s, jam median 25s). Such an answer showing no new date
+# does not end a burst while other tickets are still out: the release may be
+# in one of them, and no further burst sweep runs that late to receive it.
+# Faster answers end the burst at once, keeping the 1s burst cadence.
+DAYS_BURST_JAM_SECONDS = 3.0
 DAYS_SLOW_TRACE_THRESHOLD = 3.0
 SESSION_PROACTIVE_RENEW_SECONDS = 52 * 60
 _days_hedge_override: ContextVar[Optional[float]] = ContextVar(
     "days_hedge_override", default=None,
+)
+_days_hedge_interval_override: ContextVar[Optional[float]] = ContextVar(
+    "days_hedge_interval_override", default=None,
 )
 _times_update_callback: ContextVar[Optional[Callable[[str, List[str]], None]]] = ContextVar(
     "times_update_callback", default=None,
@@ -96,6 +108,19 @@ def days_hedge_delay(seconds: Optional[float]) -> Iterator[None]:
         yield
     finally:
         _days_hedge_override.reset(token)
+
+
+@contextmanager
+def days_burst_hedge_interval(seconds: Optional[float]) -> Iterator[None]:
+    """Temporarily override the spacing of the burst's fresh hedge waves."""
+    if seconds is None:
+        yield
+        return
+    token = _days_hedge_interval_override.set(max(0.0, float(seconds)))
+    try:
+        yield
+    finally:
+        _days_hedge_interval_override.reset(token)
 SITE_TIME_RE = re.compile(r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?", re.ASCII)
 BOOKING_HINT_RE = re.compile(
     r"\b(?:no longer available|not available|already taken|no (?:available )?time slots|"
@@ -378,9 +403,23 @@ class AisClient:
         self._days_hedge_socks_lock = self._days_hedge_socks_locks[0]
         self._days_live_lock = threading.Lock()
         self._days_live_queues: Dict[Tuple[str, int], Queue] = {}
+        # Pre-mark checkpoint tickets (launch_days_ticket): one in flight per
+        # client, counted per calendar so a burst can wait for its answer.
+        self._days_early_lock = threading.Lock()
+        self._days_early_pending: Dict[Tuple[str, int], int] = {}
+        # (schedule_id, facility_id) -> (perf_counter, wall time, route) of the
+        # days.json answer the caller acted on; the booking speed audit
+        # measures client-side delay from here.
+        self._days_answers: Dict[Tuple[str, int], Tuple[float, float, str]] = {}
+        # (schedule_id, facility_id) -> dates of the last answer handed to the
+        # caller. A burst ends early only on an answer showing a date outside
+        # this set (slots appear only at release marks, so anything else is
+        # the pre-release calendar and the burst keeps waiting).
+        self._days_seen: Dict[Tuple[str, int], frozenset] = {}
         self._days_hedge_delay = DAYS_GATEWAY_HEDGE_DELAY
         self._days_burst_hedge_interval = DAYS_BURST_HEDGE_INTERVAL
         self._days_burst_hedge_waves = DAYS_BURST_HEDGE_WAVES
+        self._days_burst_jam_seconds = DAYS_BURST_JAM_SECONDS
         proxy_scheme, separator, _ = times_socks_proxy.partition("://")
         self._times_socks_proxy = (
             times_socks_proxy if separator and proxy_scheme.lower() in ("socks5", "socks5h") else ""
@@ -931,17 +970,23 @@ class AisClient:
         hedge_delay = self._days_hedge_delay if override is None else max(0.0, float(override))
         if gateway is None and hedge_delay > 0.0:
             try:
-                return self._read_calendar(schedule_id, facility_id, gateway=None)
+                days, etag = self._read_calendar(schedule_id, facility_id, gateway=None)
             except SessionExpired:
                 self.invalidate_prewarm()
                 raise
+            if days is not None:
+                self._note_days_answer(schedule_id, facility_id, "direct", days)
+            return days, etag
 
         is_urgent = getattr(http._urgent, "depth", 0) > 0
         socks_proxy = self._times_socks_proxy
         socks_name = socks_proxy.partition("://")[0].lower() if socks_proxy else ""
         snapshot = self._session_snapshot() if hedge_delay <= 0.0 else None
         live_key = (schedule_id, facility_id)
-        results: Queue[Tuple[str, Optional[List[date]], Optional[str], Optional[Exception], bool]] = Queue()
+        # (route, days, etag, error, forwarded, seconds the ticket was out)
+        results: Queue[
+            Tuple[str, Optional[List[date]], Optional[str], Optional[Exception], bool, float]
+        ] = Queue()
 
         def query(
             route_gateway: Optional[http.Gateway],
@@ -960,6 +1005,7 @@ class AisClient:
             days: Optional[List[date]] = None
             etag: Optional[str] = None
             error: Optional[Exception] = None
+            sent = time.monotonic()
             try:
                 def run_read() -> Tuple[Optional[List[date]], Optional[str]]:
                     if fresh_session:
@@ -989,7 +1035,8 @@ class AisClient:
             finally:
                 if release is not None:
                     release()
-                results.put((name, days, etag, error, False))
+                age = time.monotonic() - sent
+                results.put((name, days, etag, error, False, age))
                 if days and error is None:
                     with self._days_live_lock:
                         active_queue = self._days_live_queues.get(live_key)
@@ -998,7 +1045,7 @@ class AisClient:
                             f"days.json for schedule {schedule_id}, {consulate_name(facility_id)} "
                             f"route={name}: forwarding late hit ({len(days)} date(s)) to active sweep"
                         )
-                        active_queue.put((name, days, etag, None, True))
+                        active_queue.put((name, days, etag, None, True, age))
 
         def start_route(
             route_gateway: Optional[http.Gateway],
@@ -1038,6 +1085,30 @@ class AisClient:
             # plus staggered fresh-connection hedging if wave 1 stalls.
             with self._days_live_lock:
                 self._days_live_queues[live_key] = results
+                early_at_start = self._days_early_pending.get(live_key, 0)
+            if early_at_start:
+                self._log(
+                    f"days.json for schedule {schedule_id}, {consulate_name(facility_id)}: "
+                    "checkpoint ticket still held by the server; the burst takes its answer too"
+                )
+
+            def early_pending() -> bool:
+                with self._days_live_lock:
+                    return self._days_early_pending.get(live_key, 0) > 0
+
+            # Dates the caller already saw. Slots appear only at release
+            # marks, so an answer adding none of them is the pre-release
+            # calendar. If the site was jammed (the answer took
+            # DAYS_BURST_JAM_SECONDS or more), it does not end the burst while
+            # another ticket can still bring the release -- no later burst
+            # sweep runs to receive it; the latest such answer is returned once
+            # nothing else is pending.
+            baseline = self._days_seen.get(live_key)
+            fallback: Optional[Tuple[str, List[date], Optional[str]]] = None
+
+            def others_pending() -> bool:
+                return in_flight > 0 or early_pending() or not results.empty()
+
             try:
                 burst_started = time.monotonic()
                 burst_timeout = max(float(self.timeout), DAYS_BURST_ATTEMPT_TIMEOUT)
@@ -1080,32 +1151,51 @@ class AisClient:
                     )
 
                 if in_flight == 0:
-                    if start_route(
-                        None, self._days_hedge_direct_locks[0], fresh_session=True,
-                        timeout=burst_timeout, attempts=1, route_label="direct(hedge)",
-                    ):
-                        in_flight += 1
+                    for wave_idx, hedge_lock in enumerate(self._days_hedge_direct_locks):
+                        tag = "hedge" if wave_idx == 0 else f"hedge-{wave_idx + 1}"
+                        if start_route(
+                            None, hedge_lock, fresh_session=True,
+                            timeout=burst_timeout, attempts=1, route_label=f"direct({tag})",
+                        ):
+                            in_flight += 1
+                            break
                     else:
-                        try:
-                            return self._read_calendar(
-                                schedule_id, facility_id, gateway=gateway,
-                                timeout=burst_timeout,
-                                attempts=1,
-                            )
-                        except SessionExpired:
-                            self.invalidate_prewarm()
-                            raise
+                        # Every route still holds a ticket from an earlier
+                        # sweep; their answers are forwarded to this queue.
+                        # Wait for them (a route restarts as soon as it
+                        # frees) instead of a blocking request that would
+                        # drop those answers and queue behind them.
+                        self._log(
+                            f"days.json for schedule {schedule_id}, {consulate_name(facility_id)}: "
+                            "every route still has a ticket in flight; waiting for their answers"
+                        )
+                waiting_on_earlier = in_flight == 0
+
+                def keep_waiting() -> bool:
+                    if others_pending():
+                        return True
+                    return (
+                        waiting_on_earlier
+                        and bool(deferred)
+                        and time.monotonic() - burst_started < burst_timeout
+                    )
 
                 hedge_waves_sent = 0
                 max_hedge_waves = min(
                     max(0, int(self._days_burst_hedge_waves)),
                     len(self._days_hedge_direct_locks),
                 )
-                hedge_interval = max(0.0, float(self._days_burst_hedge_interval))
+                interval_override = _days_hedge_interval_override.get()
+                hedge_interval = max(0.0, float(
+                    self._days_burst_hedge_interval if interval_override is None else interval_override
+                ))
 
-                while in_flight > 0:
+                while keep_waiting():
                     wait_slice: Optional[float] = None
-                    if deferred:
+                    if deferred or in_flight <= 0:
+                        # Nothing of ours in flight: only the checkpoint
+                        # ticket or earlier sweeps' tickets are left. They
+                        # post to this queue when done; re-check anyway.
                         wait_slice = 0.5
                     if hedge_waves_sent < max_hedge_waves and hedge_interval > 0.0:
                         next_due = hedge_interval * (hedge_waves_sent + 1)
@@ -1118,7 +1208,7 @@ class AisClient:
                     got_result = False
                     forwarded = False
                     try:
-                        _route, days, etag, error, forwarded = results.get(timeout=wait_slice)
+                        _route, days, etag, error, forwarded, age = results.get(timeout=wait_slice)
                         if not forwarded:
                             in_flight -= 1
                         got_result = True
@@ -1127,7 +1217,18 @@ class AisClient:
 
                     if got_result:
                         if days is not None:
-                            return days, etag
+                            news = baseline is None or not baseline.issuperset(days)
+                            jammed = age >= self._days_burst_jam_seconds
+                            if news or not jammed or not others_pending():
+                                self._note_days_answer(schedule_id, facility_id, _route, days)
+                                return days, etag
+                            if fallback is None:
+                                self._log(
+                                    f"days.json for schedule {schedule_id}, {consulate_name(facility_id)} "
+                                    f"route={_route}: no date the last answer lacked after {age:.1f}s "
+                                    "(site jammed); waiting for the tickets still in flight"
+                                )
+                            fallback = (_route, days, etag)
                         if isinstance(error, SessionExpired) and session_error is None:
                             session_error = error
                         elif error is not None and not isinstance(error, SessionExpired):
@@ -1178,6 +1279,11 @@ class AisClient:
                                 f"days.json for schedule {schedule_id}, {consulate_name(facility_id)}: "
                                 f"still waiting after {elapsed:.1f}s; hedging fresh {'+'.join(wave_names)}"
                             )
+
+                if fallback is not None:
+                    _route, days, etag = fallback
+                    self._note_days_answer(schedule_id, facility_id, _route, days)
+                    return days, etag
             finally:
                 with self._days_live_lock:
                     if self._days_live_queues.get(live_key) is results:
@@ -1195,9 +1301,10 @@ class AisClient:
                     raise
             in_flight = 1
             try:
-                _route, days, etag, error, _forwarded = results.get(timeout=hedge_delay)
+                _route, days, etag, error, _forwarded, _age = results.get(timeout=hedge_delay)
                 in_flight -= 1
                 if days is not None:
+                    self._note_days_answer(schedule_id, facility_id, _route, days)
                     return days, etag
                 if isinstance(error, SessionExpired):
                     session_error = error
@@ -1212,9 +1319,10 @@ class AisClient:
                 in_flight += 1
 
             while in_flight > 0:
-                _route, days, etag, error, _forwarded = results.get()
+                _route, days, etag, error, _forwarded, _age = results.get()
                 in_flight -= 1
                 if days is not None:
+                    self._note_days_answer(schedule_id, facility_id, _route, days)
                     return days, etag
                 if isinstance(error, SessionExpired) and session_error is None:
                     session_error = error
@@ -1225,6 +1333,103 @@ class AisClient:
             self.invalidate_prewarm()
             raise session_error
         return None, None
+
+    def _note_days_answer(
+        self, schedule_id: str, facility_id: int, route: str, days: Sequence[date],
+    ) -> None:
+        key = (schedule_id, facility_id)
+        self._days_answers[key] = (time.perf_counter(), time.time(), route)
+        self._days_seen[key] = frozenset(days)
+
+    def launch_days_ticket(self, schedule_id: str, facility_id: int) -> bool:
+        """Send one days.json request in the background and return at once.
+
+        Used at the pre-mark checkpoint (~T-15.5s). If the site answers before
+        the burst starts, the (pre-release) answer is only logged. If the site
+        holds the request through the mark -- 12-17 18:50 held one from T-16 to
+        T+18 and it carried the new date -- the burst that is running by then
+        waits for it like one of its own tickets and ends on its answer if it
+        shows a date the last answer lacked (a pre-release answer that slow
+        does not end the burst while the burst's tickets are out). Never
+        blocks the caller.
+        """
+        if not self._days_early_lock.acquire(blocking=False):
+            self._log(
+                f"days.json for schedule {schedule_id}, {consulate_name(facility_id)} "
+                "route=direct(early): skipped, previous checkpoint ticket still in flight"
+            )
+            return False
+        live_key = (schedule_id, facility_id)
+        label = "direct(early)"
+        timeout = max(float(self.timeout), DAYS_BURST_ATTEMPT_TIMEOUT)
+        try:
+            snapshot = self._session_snapshot()
+            with self._days_live_lock:
+                self._days_early_pending[live_key] = self._days_early_pending.get(live_key, 0) + 1
+        except Exception:
+            self._days_early_lock.release()
+            raise
+
+        launched = time.monotonic()
+
+        def run() -> None:
+            days: Optional[List[date]] = None
+            etag: Optional[str] = None
+            try:
+                with http.urgent(), self._route_session("", snapshot) as session:
+                    try:
+                        days, etag = self._read_calendar(
+                            schedule_id, facility_id, gateway=None, session=session,
+                            timeout=timeout, attempts=1, route_label=label,
+                        )
+                    finally:
+                        self.session.site_replies += session.site_replies
+            except Exception as exc:  # the burst's own tickets report errors
+                days = None
+                self._log(
+                    f"days.json for schedule {schedule_id}, {consulate_name(facility_id)} "
+                    f"route={label}: {type(exc).__name__}"
+                )
+            finally:
+                self._days_early_lock.release()
+                with self._days_live_lock:
+                    active_queue = self._days_live_queues.get(live_key)
+                    if active_queue is not None:
+                        # Post before the pending count drops (same lock), so
+                        # a burst that sees no ticket pending finds this answer
+                        # queued. Always post (forwarded=True: not one of the
+                        # burst's own tickets) so a waiting burst re-checks at
+                        # once; the burst's news rule decides if it ends there.
+                        active_queue.put(
+                            (label, days or None, etag, None, True, time.monotonic() - launched)
+                        )
+                    left = self._days_early_pending.get(live_key, 1) - 1
+                    if left > 0:
+                        self._days_early_pending[live_key] = left
+                    else:
+                        self._days_early_pending.pop(live_key, None)
+                if active_queue is not None and days:
+                    self._log(
+                        f"days.json for schedule {schedule_id}, {consulate_name(facility_id)} "
+                        f"route={label}: answer ({len(days)} date(s)) handed to the running burst"
+                    )
+
+        try:
+            threading.Thread(target=run, daemon=True, name="days-early").start()
+        except RuntimeError:
+            with self._days_live_lock:
+                left = self._days_early_pending.get(live_key, 1) - 1
+                if left > 0:
+                    self._days_early_pending[live_key] = left
+                else:
+                    self._days_early_pending.pop(live_key, None)
+            self._days_early_lock.release()
+            return False
+        self._log(
+            f"days.json for schedule {schedule_id}, {consulate_name(facility_id)}: "
+            "checkpoint ticket sent in the background"
+        )
+        return True
 
     def _read_calendar(
         self,
@@ -1750,17 +1955,20 @@ class AisClient:
 
     def remember_roster(self, schedule_id: str, facility_id: int,
                         times: List[str]) -> List[str]:
-        """Record a facility's full operating time-slot roster learned off-peak.
+        """Merge time slots seen on an off-peak day into the facility's roster.
 
         Stored separately from ``_known_times`` (real-drop times) so real
-        observed drops keep top priority while the learned roster replaces the
-        hard-coded ``AGGRESSIVE_BOOKING_TIMES`` guess with the post's actual
-        slots, spread across the day.
+        observed drops keep top priority. One probe only shows what is still
+        open on that day -- on 2026-12-17 a lingering Vancouver day showed
+        just ``07:30`` while the real drop was ``10:30`` -- so each probe is
+        merged into what was learned before and never replaces it, and the
+        hard-coded ``AGGRESSIVE_BOOKING_TIMES`` stay behind it as candidates.
         """
-        spread = _spread_roster(times)
-        if not spread:
-            return []
         with self._prewarm_lock:
+            previous = list(self._facility_rosters.get(facility_id) or [])
+            spread = _spread_roster([*previous, *times])
+            if not spread:
+                return []
             self._facility_rosters[facility_id] = list(spread)
         if self._on_remember_roster is not None:
             try:
@@ -1828,14 +2036,14 @@ class AisClient:
             persisted = list(self._known_times.get(facility_id) or [])
             roster = list(self._facility_rosters.get(facility_id) or [])
         from_form = list((warmed.known_times or {}).get(facility_id) or [])
-        remembered = [
-            t for t in dict.fromkeys([*persisted, *from_form])
+        # Real drops first, then the learned roster, then the guesses: a
+        # partial roster must never shrink the set (12-17: roster ["07:30"]
+        # left a single wrong candidate while the drop was 10:30).
+        ordered = [
+            t for t in dict.fromkeys([*persisted, *from_form, *roster, *AGGRESSIVE_BOOKING_TIMES])
             if SITE_TIME_RE.fullmatch(t)
         ]
-        fallback = tuple(roster) if roster else AGGRESSIVE_BOOKING_TIMES
-        if not remembered:
-            return fallback
-        return tuple(dict.fromkeys([*remembered, *fallback]))
+        return tuple(ordered[:AGGRESSIVE_MAX_CANDIDATES])
 
     def _book_aggressive(
         self, slot: Slot, warmed: PrewarmedForm, proxy: str, dry_run: bool, booking_tps: float,
@@ -1843,23 +2051,34 @@ class AisClient:
         routes = self._aggressive_routes(proxy)
         route_desc = "+".join(name for name, _ in routes)
         times = self._aggressive_candidates(warmed, slot.facility_id)
+        # booking_tps <= 0: every candidate goes on the wire at once, with no
+        # in-flight cap and no client-side give-up before http_timeout. The
+        # drop is gone within seconds, so pacing only ever delays the one
+        # candidate that matters (12-16: 2 of 17 sent; 12-17: right time 4.5s late).
+        unlimited = booking_tps <= 0
+        pacing = "all at once" if unlimited else f"booking_tps={booking_tps:g} POST(s)/s"
         self._log(
             f"aggressive booking for schedule {slot.schedule_id} route={route_desc}: {slot}; "
             f"{len(times)} candidates {times[0]}..{times[-1]} + parallel times.json, "
-            f"booking_tps={booking_tps:g} POST(s)/s"
+            f"{pacing}"
         )
         if dry_run:
             self._log("TEST MODE: stopping before aggressive booking POSTs")
             return False
 
+        audit_t0 = time.perf_counter()
+        # Speed audit: when each request went on the wire and when it came back.
+        audit_lock = threading.Lock()
+        audit_posts: List[Tuple[bool, float, float]] = []  # (exact, sent, finished)
+        audit_times: Dict[str, float] = {}
         snapshot = self._session_snapshot()
         payload = {**warmed.payload, FACILITY_KEY: str(slot.facility_id), DATE_KEY: slot.day.isoformat()}
         stop = threading.Event()
         stop_blind = threading.Event()
         confirmation_lock = threading.Lock()
         state_lock = threading.Lock()
-        route_gates = [
-            threading.BoundedSemaphore(AGGRESSIVE_MAX_IN_FLIGHT_PER_ROUTE)
+        route_gates: List[Optional[threading.BoundedSemaphore]] = [
+            None if unlimited else threading.BoundedSemaphore(AGGRESSIVE_MAX_IN_FLIGHT_PER_ROUTE)
             for _ in routes
         ]
         shown = None
@@ -1890,6 +2109,7 @@ class AisClient:
 
         def fetch_times() -> None:
             token = _times_update_callback.set(on_times_update)
+            audit_times["sent"] = time.perf_counter()
             try:
                 with http.urgent():
                     found = self.get_available_times(slot.schedule_id, slot.facility_id, slot.day)
@@ -1897,6 +2117,7 @@ class AisClient:
                 found = None
             finally:
                 _times_update_callback.reset(token)
+                audit_times["answered"] = time.perf_counter()
             times_result[0] = found
             if found is not None:
                 if found:
@@ -1955,10 +2176,14 @@ class AisClient:
             nonlocal post_seq
             response: Optional[http.Response] = None
             error: Optional[Exception] = None
-            post_timeout = None if urgent_exact else min(self.timeout, AGGRESSIVE_BLIND_POST_TIMEOUT)
+            post_timeout = (
+                None if urgent_exact or unlimited
+                else min(self.timeout, AGGRESSIVE_BLIND_POST_TIMEOUT)
+            )
             with http.urgent(), self._route_session(route_proxy, snapshot) as session:
                 token = self._booking_transport.set((route_name, session))
                 try:
+                    sent_at = time.perf_counter()
                     try:
                         response, _ = self._post_booking_request(
                             candidate,
@@ -1968,6 +2193,8 @@ class AisClient:
                     except http.RequestException as exc:
                         error = exc
                     finally:
+                        with audit_lock:
+                            audit_posts.append((urgent_exact, sent_at, time.perf_counter()))
                         if gate is not None:
                             gate.release()
                     skip_blind_readback = False
@@ -2015,10 +2242,11 @@ class AisClient:
             gate: Optional[threading.BoundedSemaphore] = None
             if not urgent_exact:
                 gate = route_gates[route_index]
-                gate.acquire()
-                if stop.is_set() or stop_blind.is_set():
-                    gate.release()
-                    return 0
+                if gate is not None:
+                    gate.acquire()
+                    if stop.is_set() or stop_blind.is_set():
+                        gate.release()
+                        return 0
 
             candidate = Slot(slot.schedule_id, slot.facility_id, slot.day, candidate_time)
             attempt = {**payload, TIME_KEY: candidate_time}
@@ -2170,7 +2398,7 @@ class AisClient:
                     if stop.is_set() or stop_blind.is_set():
                         break
                     # Pace blind POSTs separately before using the urgent transport.
-                    if (
+                    if not unlimited and (
                         not http.limiter.acquire_booking(booking_tps, stop_blind)
                         or stop.is_set()
                         or stop_blind.is_set()
@@ -2185,7 +2413,9 @@ class AisClient:
 
                 while True:
                     while pending:
-                        done, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                        # 10ms: the exact POST for a time times.json just
+                        # revealed must not sit behind a coarse poll.
+                        done, pending = wait(pending, timeout=0.01, return_when=FIRST_COMPLETED)
                         if active_readback in done:
                             active_readback.result()
                             active_readback = None
@@ -2212,6 +2442,9 @@ class AisClient:
         finally:
             self.invalidate_prewarm(slot.schedule_id)
 
+        with audit_lock:
+            posts_seen = list(audit_posts)
+        self._log(self._speed_audit(slot, audit_t0, posts_seen, dict(audit_times)))
         confirmed = slot.confirmed_appointment is not None
         self._log(
             f"aggressive booking for schedule {slot.schedule_id} route={route_desc}: "
@@ -2219,6 +2452,57 @@ class AisClient:
             f"{'confirmed' if confirmed else 'unconfirmed'}"
         )
         return confirmed
+
+    def _speed_audit(
+        self, slot: Slot, audit_t0: float,
+        posts: List[Tuple[bool, float, float]], times_marks: Dict[str, float],
+    ) -> str:
+        """One line splitting a booking attempt into client delay and site time.
+
+        Client-side: from the days.json answer the booking acted on to each
+        request going on the wire. Everything after that (queueing at the
+        site, TCP/TLS setup, the reply) is the site's or the network's.
+        """
+        parts: List[str] = []
+        client: List[float] = []
+        base = audit_t0
+        answered = self._days_answers.get((slot.schedule_id, slot.facility_id))
+        if answered is not None and 0.0 <= audit_t0 - answered[0] < 120.0:
+            t_days, wall, route = answered
+            base = t_days
+            mark = ((wall + 150.0) % 300.0) - 150.0
+            stamp = datetime.fromtimestamp(wall).strftime("%H:%M:%S.%f")[:-3]
+            parts.append(f"days.json answer {stamp} (5-min mark{mark:+.3f}s, route={route})")
+            parts.append(f"booking started +{(audit_t0 - t_days) * 1000:.0f}ms")
+            client.append(audit_t0 - t_days)
+        blind = sorted(sent for exact, sent, _ in posts if not exact)
+        if blind:
+            parts.append(
+                f"{len(blind)} blind POST(s) on the wire "
+                f"+{(blind[0] - base) * 1000:.0f}..+{(blind[-1] - base) * 1000:.0f}ms"
+            )
+            client.append(blind[-1] - base)
+        times_sent = times_marks.get("sent")
+        times_answered = times_marks.get("answered")
+        if times_sent is not None:
+            parts.append(f"times.json on the wire +{(times_sent - base) * 1000:.0f}ms")
+            client.append(times_sent - base)
+            if times_answered is not None:
+                parts.append(f"site answered it in {times_answered - times_sent:.2f}s")
+        exact = sorted(sent for is_exact, sent, _ in posts if is_exact)
+        if exact and times_answered is not None:
+            lag = exact[0] - times_answered
+            parts.append(f"exact POST on the wire {lag * 1000:+.0f}ms after that answer")
+            client.append(max(0.0, lag))
+        waits = [finished - sent for _, sent, finished in posts]
+        if waits:
+            parts.append(f"site/network time per POST {min(waits):.2f}..{max(waits):.2f}s")
+        worst = max(client) if client else 0.0
+        return (
+            f"speed audit for schedule {slot.schedule_id} @ {slot.day}: "
+            + "; ".join(parts)
+            + f"; client-side worst {worst * 1000:.0f}ms"
+        )
 
     def _book_both_routes(
         self, slot: Slot, dry_run: bool, *, warmed: Optional[PrewarmedForm] = None,

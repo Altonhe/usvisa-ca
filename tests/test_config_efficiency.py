@@ -77,7 +77,11 @@ def test_booking_tps_defaults_to_one_and_accepts_fractions(example):
     example.write_text("booking_tps: 2.5\n" + text, encoding="utf-8")
     assert load_config(example).booking_tps == 2.5
 
+    # 0 = no pacing: every candidate goes out at once.
     example.write_text("booking_tps: 0\n" + text, encoding="utf-8")
+    assert load_config(example).booking_tps == 0.0
+
+    example.write_text("booking_tps: -1\n" + text, encoding="utf-8")
     with pytest.raises(ConfigError, match="booking_tps"):
         load_config(example)
 

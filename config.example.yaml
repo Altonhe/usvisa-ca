@@ -107,12 +107,15 @@ booking_prewarm_ttl: 300
 # a POST naming an unavailable time cannot be established without sending one.
 speculative_booking: false
 
-# With a reusable prewarmed NIV form, skip times.json for a matching date and
-# send up to 17 candidate times from 07:30 through 11:30. Stop sending new
-# POSTs once readback confirms the date.
+# With a reusable prewarmed NIV form, POST every candidate time (real drops,
+# learned roster, then 07:30..11:30 guesses) for a matching date while
+# times.json is still in flight. Stop sending new POSTs once readback
+# confirms the date.
 aggressive_booking: false
-# Maximum aggressive booking POSTs per second across all accounts, separate
-# from max_requests_per_second. Fractions are allowed.
+# Blind aggressive POSTs per second across all accounts, separate from
+# max_requests_per_second. Fractions are allowed. 0 = every candidate goes on
+# the wire at once with no client-side timeout shorter than http_timeout
+# (fastest; ~17 POSTs per drop).
 booking_tps: 1
 
 # --- Adaptive polling -------------------------------------------------------

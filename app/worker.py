@@ -33,7 +33,8 @@ from . import httpclient as http
 from .ais_client import (AisClient, AisError, CalendarDays, LoginFailed,
                          SESSION_PROACTIVE_RENEW_SECONDS, Schedule,
                          SessionExpired, Slot, TransientNetworkError,
-                         days_hedge_delay, parse_site_date)
+                         days_burst_hedge_interval, days_hedge_delay,
+                         parse_site_date)
 from .capsolver import CapSolver, CapSolverError
 from .config import Account, Application, Config, Group, Target
 from .consulates import consulate_local_hour, consulate_name
@@ -136,12 +137,19 @@ class Worker:
         self._active_sweep_plan: Optional[SweepPlan] = None
         # facility_id -> monotonic timestamp when next off-peak roster probe is allowed.
         self._roster_next_learn: Dict[int, float] = {}
+        # Polls of the last full sweep, replayed as background tickets at the
+        # pre-mark checkpoint (SweepPlan.early_ticket).
+        self._last_polls: List[Poll] = []
+        # Background prewarm before a release mark; never more than one.
+        self._prewarm_thread: Optional[threading.Thread] = None
+        self._prewarm_thread_lock = threading.Lock()
         self._log_lock = threading.Lock()
 
     # -- logging ---------------------------------------------------------
 
     def log(self, message: str) -> None:
-        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        # Milliseconds: release timing is judged in fractions of a second.
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
         with self._log_lock:
             sys.stdout.write(f"[{stamp}] {message}\n")
             sys.stdout.flush()
@@ -293,7 +301,11 @@ class Worker:
             self.store.last_sweep_started = datetime.now(timezone.utc)
             self.log(f"--- sweep #{self.store.sweep_count} ---")
             try:
-                self._sweep()
+                waking = self._active_sweep_plan
+                # Pre-mark checkpoint: only put a days.json ticket in the
+                # site's queue, never block the loop on it (see launch_days_ticket).
+                if not (waking is not None and waking.early_ticket and self._launch_early_tickets()):
+                    self._sweep()
                 self.store.worker_error = ""
             except Exception as exc:  # noqa: BLE001 - the loop must survive
                 self.store.worker_error = str(exc)
@@ -350,7 +362,9 @@ class Worker:
                 self._done_streak = 0
 
             if plan.force_prewarm:
-                self._prewarm_all_accounts(max_age=min(60.0, self._prewarm_refresh_ttl()))
+                # In the background: a jammed site can hold the appointment
+                # page past the burst start, and the burst must start on time.
+                self._prewarm_in_background(max_age=min(60.0, self._prewarm_refresh_ttl()))
             else:
                 initial_sleep = (
                     max(0.0, (plan.target_utc - datetime.now(timezone.utc)).total_seconds())
@@ -470,6 +484,52 @@ class Worker:
         margin = self._current_interval() + self.config.http_timeout + 15
         return max(0.0, min(ttl * 0.5, ttl - margin))
 
+    def _prewarm_in_background(self, max_age: float) -> None:
+        """Run :meth:`_prewarm_all_accounts` on a daemon thread (one at a time)."""
+        with self._prewarm_thread_lock:
+            if self._prewarm_thread is not None and self._prewarm_thread.is_alive():
+                return
+            thread = threading.Thread(
+                target=self._prewarm_all_accounts, args=(max_age,),
+                daemon=True, name="prewarm",
+            )
+            self._prewarm_thread = thread
+        thread.start()
+
+    def _protected_phase(self) -> bool:
+        """Is the loop inside the window around a release mark?
+
+        True from the pre-mark checkpoint through the burst. Nothing optional
+        may run on the loop then: 12-15 ran discovery inside four burst sweeps
+        (17:15, 19:20, 21:10, 23:15) and the days.json race started 2, 22, 38
+        and 41 seconds late.
+        """
+        plan = self._active_sweep_plan
+        return bool(plan is not None and (plan.urgent_poll or plan.early_ticket))
+
+    def _launch_early_tickets(self) -> bool:
+        """Send the checkpoint's background days.json tickets; True if any went out.
+
+        Replays the last sweep's polls for strategy-covered consulates, one
+        ticket per calendar, on an account that already has a session. Falls
+        back to a regular sweep (False) when there is nothing to replay.
+        """
+        covered = {s.facility_id for s in self._active_strategies()}
+        launched = False
+        for poll in self._last_polls:
+            if covered and poll.facility_id not in covered:
+                continue
+            for poller in poll.candidates:
+                client = self._clients.get(poller.account)
+                launch = getattr(client, "launch_days_ticket", None)
+                if callable(launch):
+                    try:
+                        launched = bool(launch(poller.schedule_id, poll.facility_id)) or launched
+                    except Exception as exc:  # noqa: BLE001 - fall back to a sweep
+                        self.log(f"[{poller.account}] checkpoint ticket failed to start: {exc}")
+                    break
+        return launched
+
     def _prewarm_all_accounts(self, max_age: float) -> None:
         """Ensure every active non-canary account has a freshly prewarmed form."""
         for account in self.config.accounts:
@@ -557,7 +617,7 @@ class Worker:
         """
         if not (self.config.aggressive_booking or self.config.speculative_booking):
             return
-        if self._active_sweep_plan is not None and self._active_sweep_plan.urgent_poll:
+        if self._protected_phase():
             return
         remember_roster = getattr(client, "remember_roster", None)
         if not callable(remember_roster):
@@ -581,11 +641,13 @@ class Worker:
             return
         learned = remember_roster(schedule_id, facility_id, times)
         self._roster_next_learn[facility_id] = now + ROSTER_LEARN_INTERVAL
+        if not learned:
+            return
         ordered = sorted(learned)
         self.log(
-            f"[{account.name}] learned {len(ordered)} time slot(s) for "
-            f"{consulate_name(facility_id)} from off-peak day {sample_day}: "
-            f"{ordered[0]}..{ordered[-1]}"
+            f"[{account.name}] off-peak day {sample_day} at "
+            f"{consulate_name(facility_id)} showed {sorted(times)}; learned roster now "
+            f"{len(ordered)} time slot(s) {ordered[0]}..{ordered[-1]} (merged, guesses kept)"
         )
 
     def _emit_metrics(self) -> None:
@@ -676,9 +738,11 @@ class Worker:
         # increase means the site itself answered something (see
         # httpclient.site_replied), which clears the egress without a probe.
         replies_before = {name: _site_replies(c) for name, c in self._clients.items()}
+        protected = self._protected_phase()
 
         if self.network is not None:
-            self.network.maybe_return_to_vpn(self._stop.is_set)
+            if not protected:  # the VPN probe can wait for an off-mark sweep
+                self.network.maybe_return_to_vpn(self._stop.is_set)
             if self.network.paused() and not self.network.check_paused(
                 self._stop.is_set
             ):
@@ -704,13 +768,15 @@ class Worker:
             # Only a fresh sign-in or discovery is heavy enough to be worth
             # spacing out from the next account's.
             heavy = account.name not in self._clients or (
-                not account.canary and self._discovery_stale(account)
+                not account.canary
+                and self._discovery_stale(account)
+                and not (protected and account.name in self._discovery_cache)
             )
             try:
                 client = self._client_for(account)
                 applications = (
                     [] if account.canary
-                    else self._resolve_applications(account, client)
+                    else self._resolve_applications(account, client, allow_stale=protected)
                 )
             except Exception as exc:  # noqa: BLE001 - isolate to this account
                 self._incident(incidents, failed, account, exc)
@@ -736,6 +802,7 @@ class Worker:
             for app in account.applications
         ]
         plan = self._planner.plan(subscriptions, canaries, sweep)
+        self._last_polls = list(plan.polls)
         self._last_load = plan.load()
         if plan.polls:
             self.log(plan.summary())
@@ -884,6 +951,7 @@ class Worker:
 
         plan = self._active_sweep_plan
         hedge = plan.days_hedge_delay if plan is not None else None
+        hedge_interval = plan.days_hedge_interval if plan is not None else None
         urgent_poll = bool(plan and plan.urgent_poll)
         limit = max(1, self.config.max_concurrent_requests)
         delay = 0 if urgent_poll else (self.config.consulate_poll_delay if limit == 1 else 0)
@@ -908,7 +976,7 @@ class Worker:
                     if not first and self._stop.wait(delay):
                         return None, None
                 try:
-                    with days_hedge_delay(hedge):
+                    with days_hedge_delay(hedge), days_burst_hedge_interval(hedge_interval):
                         if urgent_poll:
                             with http.urgent():
                                 days, etag = client.get_available_days_meta(
@@ -1329,11 +1397,14 @@ class Worker:
         if checked:
             self.notifier.no_availability(account.name, checked)
         # Reload the booking form for next time, off the hot path, so a match
-        # on the next sweep only has to pay times.json plus the POST.
-        self._prewarm_bookings(client, account)
+        # on the next sweep only has to pay times.json plus the POST. Around a
+        # release mark the background prewarm owns this; a synchronous fetch
+        # here would hold the next burst sweep while the site is jammed.
+        if not self._protected_phase():
+            self._prewarm_bookings(client, account)
 
     def _resolve_applications(
-        self, account: Account, client: AisClient
+        self, account: Account, client: AisClient, *, allow_stale: bool = False,
     ) -> List[Tuple[Application, Schedule]]:
         """Pair applications with their live state, reusing a fresh discovery.
 
@@ -1350,7 +1421,9 @@ class Worker:
         cached = self._discovery_cache.get(account.name)
         if cached is not None:
             age = time.monotonic() - cached[0]
-            if age < self.config.discovery_interval:
+            # allow_stale: around a release mark a stale answer is used as is;
+            # the next off-mark sweep refreshes it.
+            if age < self.config.discovery_interval or allow_stale:
                 return cached[1]
 
         pairs = self._discover_applications(account, client)

@@ -40,6 +40,13 @@ class SweepPlan:
     force_prewarm: bool = False
     # Skip the regular rate limiter on the next sweep's availability poll.
     urgent_poll: bool = False
+    # The wake at the end of this sleep only launches a background days.json
+    # ticket instead of a full (blocking) sweep. 12-17 18:50: the checkpoint
+    # sweep's days.json was held 34s from T-16, so the T-0.5 burst never ran.
+    early_ticket: bool = False
+    # Override for the burst's hedge-wave spacing on the next sweep (None =
+    # client default). The pre-mark burst puts all its tickets before the mark.
+    days_hedge_interval: Optional[float] = None
 
 
 class ConsulateStrategy(Protocol):
@@ -77,10 +84,17 @@ class VancouverFiveMinuteSniper:
       (when watching Vancouver exclusively) while waking ``prewarm_lead_seconds``
       before the 17:00 sniper window opens.
     * **Active hours (17:00..01:59 local):**
-      - Wake ``prewarm_lead_seconds`` before the burst starts (``:X4:44.5``) to
-        verify the session and ensure booking forms are freshly prewarmed, then
-        sleep to ``burst_lead_seconds`` *before* the 5-minute boundary
-        (``:X4:59.500``).
+      - Wake ``prewarm_lead_seconds`` before the burst starts (``:X4:44.5``),
+        launch one background days.json ticket (``early_ticket``; it never
+        blocks the loop, and if the server holds it through the mark its
+        answer is handed to the burst), refresh booking forms in the
+        background, then sleep to ``burst_lead_seconds`` *before* the
+        5-minute boundary (``:X4:59.500``).
+      - The first burst sweep starts its tickets at ``:X4:59.50``, ``.65``
+        and ``.80`` (``pre_mark_hedge_interval_seconds``; each also opens a
+        connection, ~0.13s), so all are on the wire before the mark: by
+        completion time the last second before the mark answered first
+        (median T+22s vs T+27s for requests sent at T+3..6s, 12-15/16 logs).
       - Across ``:X4:59.5`` .. ``:X5:10`` (straddling the 5-minute boundary),
         relax TPS (``urgent_poll=True``), race all configured routes
         immediately (``days_hedge_delay=0.0``), and poll every
@@ -98,6 +112,7 @@ class VancouverFiveMinuteSniper:
     burst_lead_seconds: float = 0.5
     burst_window_seconds: float = 10.0
     burst_interval_seconds: float = 1.0
+    pre_mark_hedge_interval_seconds: float = 0.15
     prewarm_lead_seconds: float = 15.0
     off_mark_interval_seconds: float = 60.0
     quiet_interval_seconds: float = 120.0
@@ -153,6 +168,7 @@ class VancouverFiveMinuteSniper:
                     days_hedge_delay=0.0,
                     force_prewarm=True,
                     urgent_poll=True,
+                    days_hedge_interval=self.pre_mark_hedge_interval_seconds,
                 )
             sec_to_prewarm = sec_to_burst - self.prewarm_lead_seconds
             step = self.quiet_interval_seconds if exclusive else base_interval
@@ -161,6 +177,7 @@ class VancouverFiveMinuteSniper:
                 sleep_seconds=max(0.0, sleep),
                 strategy=self.name,
                 phase="quiet" if exclusive else "shared-quiet",
+                early_ticket=sec_to_prewarm <= step,
             )
 
         # Active release window (17:00..01:59 local).
@@ -199,6 +216,7 @@ class VancouverFiveMinuteSniper:
                 days_hedge_delay=0.0,
                 force_prewarm=True,
                 urgent_poll=True,
+                days_hedge_interval=self.pre_mark_hedge_interval_seconds,
             )
 
         # 3. Between 5-minute marks: light polling, landing cleanly on the
@@ -214,6 +232,7 @@ class VancouverFiveMinuteSniper:
                 sleep_seconds=max(0.0, sec_to_prewarm),
                 strategy=self.name,
                 phase="wait-prewarm",
+                early_ticket=True,
             )
         return SweepPlan(
             sleep_seconds=max(0.0, step),
@@ -275,6 +294,7 @@ def plan_next_sweep(
     if len(coinciding) == 1:
         return best
     hedge_values = [p.days_hedge_delay for p in coinciding if p.days_hedge_delay is not None]
+    interval_values = [p.days_hedge_interval for p in coinciding if p.days_hedge_interval is not None]
     return SweepPlan(
         sleep_seconds=best.sleep_seconds,
         strategy=best.strategy,
@@ -283,4 +303,6 @@ def plan_next_sweep(
         days_hedge_delay=min(hedge_values) if hedge_values else None,
         force_prewarm=any(p.force_prewarm for p in coinciding),
         urgent_poll=any(p.urgent_poll for p in coinciding),
+        early_ticket=any(p.early_ticket for p in coinciding),
+        days_hedge_interval=min(interval_values) if interval_values else None,
     )

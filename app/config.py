@@ -381,6 +381,7 @@ class Config:
     speculative_booking: bool = False
     # Submit the configured NIV time roster concurrently using a fresh booking form.
     aggressive_booking: bool = False
+    # Blind aggressive POSTs per second; 0 sends every candidate at once.
     booking_tps: float = 1.0
     # Poll faster during the hours slots are actually released. Empty disables
     # it and poll_interval applies around the clock. Same hourly request
@@ -844,8 +845,8 @@ def load_config(path: Optional[Path] = None) -> Config:
         if _as_bool(cap_raw.get("enabled"), False) else ""
     )
     booking_tps = _as_rate(raw.get("booking_tps"), 1.0, "booking_tps")
-    if not 0 < booking_tps < float("inf"):
-        raise ConfigError("booking_tps must be a finite number greater than 0")
+    if not 0 <= booking_tps < float("inf"):
+        raise ConfigError("booking_tps must be a finite number >= 0 (0 = every candidate at once)")
 
     return Config(
         accounts=accounts,

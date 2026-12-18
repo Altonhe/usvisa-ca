@@ -815,6 +815,50 @@ def test_aggressive_booking_posts_each_candidate_in_parallel_then_reads_back(mon
     assert any("posted=17/17" in line for line in logs)
 
 
+def test_aggressive_booking_tps_zero_puts_every_candidate_in_flight_at_once(monkeypatch):
+    """booking_tps=0: no limiter, no in-flight cap, no 15s give-up on blind POSTs.
+
+    12-16 sent 2 of 17 candidates (one route x cap 2, each hung 15s); here the
+    barrier only opens once all 17 POSTs are in flight together.
+    """
+    c = client()
+    warmed = _warm()
+    warmed.source_proxy = ""
+    warmed.source_user_agent = c.session.headers["User-Agent"]
+    expected = c._aggressive_candidates(warmed, 95)
+    all_in_flight = Barrier(len(expected), timeout=3)
+    timeouts, logs = [], []
+
+    def fake_post(session, url, *, data, timeout=None, **kwargs):
+        timeouts.append(timeout)
+        all_in_flight.wait()
+        return Resp(422)
+
+    def no_pacing(*a):
+        raise AssertionError("booking_tps=0 must not pace blind POSTs")
+
+    monkeypatch.setattr(c, "_log", logs.append)
+    monkeypatch.setattr(c, "get_available_times", lambda *a: None)
+    monkeypatch.setattr(c, "current_appointment", lambda sid: "1 November, 2027")
+    monkeypatch.setattr(http.Session, "post", fake_post)
+    monkeypatch.setattr(http.limiter, "acquire_booking", no_pacing)
+
+    slot = Slot("111", 95, date(2027, 7, 29))
+    c._note_days_answer("111", 95, "direct(early)", [date(2027, 7, 29)])
+    assert c.book_prewarmed(slot, warmed, aggressive=True, dry_run=False, booking_tps=0) is False
+    assert slot.aggressive_posts == len(expected) == 17
+    assert set(timeouts) == {c.timeout}
+    assert any("all at once" in line for line in logs)
+    # One audit line separates our own delay from the site's.
+    audit = [line for line in logs if line.startswith("speed audit for schedule 111")]
+    assert len(audit) == 1
+    assert "route=direct(early)" in audit[0]
+    assert "17 blind POST(s) on the wire +" in audit[0]
+    assert "site/network time per POST" in audit[0]
+    worst_ms = int(audit[0].rsplit("client-side worst ", 1)[1].removesuffix("ms"))
+    assert 0 <= worst_ms < 2000
+
+
 def test_aggressive_booking_retries_502_on_alternate_route(monkeypatch):
     from app import ais_client
 
@@ -1309,7 +1353,7 @@ def test_times_json_races_gateway_alongside_direct(monkeypatch):
 
 
 def test_facility_roster_learned_offpeak_persists_and_guides_aggressive_candidates(tmp_path):
-    """Off-peak roster learning replaces guessed slots, spreads across the day, and survives restarts."""
+    """Off-peak roster learning ranks learned slots ahead of the guesses and survives restarts."""
     from app.ais_client import Schedule
     from app.config import Account, Application, Target
 
@@ -1367,8 +1411,39 @@ def test_facility_roster_learned_offpeak_persists_and_guides_aggressive_candidat
     candidates = c2._aggressive_candidates(_warm(), VAN)
     assert candidates[0] == "10:15"
     assert "13:00" in candidates and "13:30" in candidates
-    # Non-existent guessed times (like 07:45) are dropped once the real roster is learned.
-    assert "07:45" not in candidates
+    # Learned slots go ahead of the guesses; the guesses stay as a safety net.
+    assert candidates.index("13:30") < candidates.index("07:45")
+
+
+def test_partial_offpeak_roster_never_shrinks_candidates(tmp_path):
+    """12-17: a lingering day showed only 07:30, the real drop was 10:30.
+
+    One probe must not replace the 17 guesses with a single candidate, and
+    later probes merge into the roster instead of overwriting it.
+    """
+    store = Store(path=tmp_path / "store.json")
+    c = AisClient(
+        "a@e.com", "p",
+        facility_rosters=store.facility_rosters(),
+        on_remember_roster=store.record_facility_roster,
+    )
+    c.remember_roster("111", VAN, ["07:30"])
+    candidates = c._aggressive_candidates(_warm(), VAN)
+    assert candidates[0] == "07:30"
+    assert "10:30" in candidates
+    assert len(candidates) == 17
+
+    c.remember_roster("111", VAN, ["13:00"])
+    assert set(c._facility_rosters[VAN]) == {"07:30", "13:00"}
+    assert set(store.facility_rosters()[VAN]) == {"07:30", "13:00"}
+    assert len(c._aggressive_candidates(_warm(), VAN)) == 18
+
+
+def test_store_merges_rosters_from_separate_clients(tmp_path):
+    store = Store(path=tmp_path / "store.json")
+    store.record_facility_roster(VAN, ["07:30"])
+    store.record_facility_roster(VAN, ["10:30"])
+    assert store.facility_rosters()[VAN] == ["10:30", "07:30"]
 
 
 # ---------------------------------------------------------------------------

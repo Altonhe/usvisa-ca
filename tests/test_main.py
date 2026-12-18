@@ -182,5 +182,5 @@ def test_worker_log_does_not_interleave_under_concurrency(tmp_path, capsys):
 
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 80
-    pattern = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] line-\d+$")
+    pattern = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}\] line-\d+$")
     assert all(pattern.match(line) for line in lines)

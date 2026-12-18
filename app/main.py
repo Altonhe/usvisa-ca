@@ -260,7 +260,10 @@ def _run(argv: Optional[List[str]] = None) -> int:
             "request(s)/s for polling and regular traffic"
         )
     if config.aggressive_booking:
-        _print(f"rate limit: at most {config.booking_tps:g} aggressive booking POST(s)/s")
+        if config.booking_tps > 0:
+            _print(f"rate limit: at most {config.booking_tps:g} aggressive booking POST(s)/s")
+        else:
+            _print("aggressive booking: every candidate time is POSTed at once (booking_tps: 0)")
 
     if args.once:
         _print("\nrunning a single sweep\n")

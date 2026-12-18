@@ -406,7 +406,10 @@ class Store:
         if not cleaned:
             return []
         with self._lock:
-            roster = list(dict.fromkeys(cleaned))[:40]
+            # Merge, never replace: another client may have learned slots
+            # this caller has not seen yet.
+            previous = self._facility_rosters.get(int(facility_id)) or []
+            roster = list(dict.fromkeys([*cleaned, *previous]))[:40]
             self._facility_rosters[int(facility_id)] = roster
             return list(roster)
 
