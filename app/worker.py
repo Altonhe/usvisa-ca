@@ -160,13 +160,63 @@ class Worker:
     def start(self) -> None:
         self.store.test_mode = self.config.test_mode
         self._seed_state()
-        for sid in self.store.booked_schedule_ids():
-            self._booked[sid] = True
-        if self._booked:
-            self.log(f"restored {len(self._booked)} previously booked application(s)")
+        self._restore_bookings()
 
         self._thread = threading.Thread(target=self._run, name="poller", daemon=True)
         self._thread.start()
+
+    def _restore_bookings(self) -> None:
+        """Reload booked applications, re-watching any the target no longer covers.
+
+        A booking ends the watch only while it still satisfies the target. If
+        the window has changed since -- say its end now falls before the booked
+        date -- the application is watched again. As always, only a strictly
+        earlier date can replace the current appointment (``_booking_ceiling``),
+        so this can never move it later.
+        """
+        kept = 0
+        for account_name, schedule_id, booked_for in self.store.booked_applications():
+            target = self._target_for(account_name, schedule_id)
+            if target is not None and not target.accepts(booked_for):
+                window = target.describe_window()
+                if target.earliest is None or target.earliest < booked_for:
+                    self.store.update_application(
+                        account_name, schedule_id,
+                        booked_for=None, booked_time="", booked_consulate="",
+                        message=(
+                            f"booked {booked_for} is outside the target window "
+                            f"({window}); watching for an earlier date"
+                        ),
+                    )
+                    self.log(
+                        f"[{account_name}] schedule {schedule_id}: booked {booked_for} "
+                        f"is outside the target window ({window}); watching again "
+                        "for an earlier date"
+                    )
+                    continue
+                # Nothing in the window is earlier than the booking, and an
+                # appointment is never moved later.
+                self.log(
+                    f"[{account_name}] schedule {schedule_id}: booked {booked_for} "
+                    f"is before the target window ({window}); appointments are only "
+                    "moved earlier, so it stays booked"
+                )
+            self._booked[schedule_id] = True
+            kept += 1
+        if kept:
+            self.log(f"restored {kept} previously booked application(s)")
+
+    def _target_for(self, account_name: str, schedule_id: str) -> Optional[Target]:
+        """The configured target an application is watched against."""
+        for account in self.config.accounts:
+            if account.name != account_name or account.canary:
+                continue
+            for app in account.applications:
+                if app.schedule_id == schedule_id:
+                    return app.target
+            # Auto-discovered applications inherit the account-level target.
+            return account.target if account.auto_discover else None
+        return None
 
     def _seed_state(self) -> None:
         """Publish the configured targets before any network call happens.

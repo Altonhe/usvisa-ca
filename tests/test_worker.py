@@ -95,6 +95,73 @@ def test_all_done_false_if_any_account_errored(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# _restore_bookings: a booking ends the watch only while the target covers it
+# ---------------------------------------------------------------------------
+
+def _booked_worker(tmp_path, *, booked_for, app_target=None, account_target=None):
+    from app.config import Account, Application
+
+    applications = [] if app_target is None else [
+        Application(schedule_id="111", label="X", target=app_target)
+    ]
+    account = Account(
+        name="A", email="a@example.com", password="p",
+        target=account_target or make_target(), applications=applications,
+    )
+    worker, store = build_worker(tmp_path)
+    worker.config.accounts = [account]
+    worker._seed_state()
+    store.register_application("A", "111", "X", app_target or account.target)
+    store.update_application(
+        "A", "111", kind="reschedule", booked_for=booked_for,
+        booked_time="08:00", booked_consulate="Vancouver",
+    )
+    return worker, store
+
+
+def test_booking_outside_a_narrowed_window_is_watched_again(tmp_path):
+    """12-20: booked 2027-05-20, then the window end moved to 2027-05-01.
+
+    The restart must look for an earlier date again, not stop at once.
+    """
+    window = make_target(earliest=date(2026, 9, 1), latest=date(2027, 5, 1))
+    worker, store = _booked_worker(tmp_path, booked_for=date(2027, 5, 20), app_target=window)
+    worker._restore_bookings()
+    assert worker._booked == {}
+    assert store.booked_schedule_ids() == []
+    status = store.snapshot()["accounts"][0]["applications"][0]
+    assert status["state"] != "booked"
+    assert "outside the target window" in status["message"]
+    assert worker._all_booked() is False
+
+
+def test_auto_discovered_booking_uses_the_account_window(tmp_path):
+    window = make_target(earliest=date(2026, 9, 1), latest=date(2027, 5, 1))
+    worker, store = _booked_worker(tmp_path, booked_for=date(2027, 5, 20), account_target=window)
+    worker._restore_bookings()
+    assert worker._booked == {}
+    assert store.booked_schedule_ids() == []
+
+
+def test_booking_inside_the_window_still_ends_the_watch(tmp_path):
+    window = make_target(earliest=date(2026, 9, 1), latest=date(2027, 5, 31))
+    worker, store = _booked_worker(tmp_path, booked_for=date(2027, 5, 20), app_target=window)
+    worker._restore_bookings()
+    assert worker._booked == {"111": True}
+    assert store.booked_schedule_ids() == ["111"]
+    assert worker._all_booked() is True
+
+
+def test_booking_before_a_later_window_stays_booked(tmp_path):
+    """Nothing in the window is earlier than the booking; a move later is never made."""
+    window = make_target(earliest=date(2027, 6, 1), latest=date(2027, 8, 1))
+    worker, store = _booked_worker(tmp_path, booked_for=date(2027, 5, 20), app_target=window)
+    worker._restore_bookings()
+    assert worker._booked == {"111": True}
+    assert store.booked_schedule_ids() == ["111"]
+
+
+# ---------------------------------------------------------------------------
 # _pick
 # ---------------------------------------------------------------------------
 

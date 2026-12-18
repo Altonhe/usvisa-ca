@@ -18,7 +18,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .consulates import consulate_name
 
@@ -414,9 +414,13 @@ class Store:
             return list(roster)
 
     def booked_schedule_ids(self) -> List[str]:
+        return [schedule_id for _account, schedule_id, _day in self.booked_applications()]
+
+    def booked_applications(self) -> List[Tuple[str, str, date]]:
+        """``(account, schedule_id, booked_for)`` for every booked application."""
         with self._lock:
             return [
-                app.schedule_id
+                (acc.name, app.schedule_id, app.booked_for)
                 for acc in self._accounts.values()
                 for app in acc.applications.values()
                 if app.booked_for
